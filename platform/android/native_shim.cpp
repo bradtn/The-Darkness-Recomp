@@ -1161,6 +1161,8 @@ thread_local GuestReadLeaseState guestReadLease;
 std::map<uintptr_t, Region> regions;
 std::map<uintptr_t, size_t> reservations;
 constexpr size_t guestPage = 4096;
+uintptr_t alignDown(uintptr_t p, size_t a) { return p & ~(a - 1); }
+uintptr_t alignUp(uintptr_t p, size_t a) { return (p + a - 1) & ~(a - 1); }
 // ANDROID: lock-free readability for guest reads. Every render capture read
 // took memoryMutex (a mutex inside libc++'s shared_mutex) and searched the
 // region map; on the Thor that was a fifth of the game thread. One byte per
@@ -1251,8 +1253,6 @@ bool fastGuestRead(uint8_t *base, uint64_t address, void *output, size_t size) n
     slot.active.store(0, std::memory_order_release);
     return true;
 }
-uintptr_t alignDown(uintptr_t p, size_t a) { return p & ~(a - 1); }
-uintptr_t alignUp(uintptr_t p, size_t a) { return (p + a - 1) & ~(a - 1); }
 int posixProtection(DWORD p) {
     if (p & PAGE_NOACCESS)
         return PROT_NONE;
