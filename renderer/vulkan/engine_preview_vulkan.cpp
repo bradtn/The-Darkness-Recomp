@@ -904,6 +904,9 @@ struct EnginePreviewVulkan::Impl {
     uint64_t calibrationFrameId = 0;
     bool calibrationInitialized = false;
     MetalQueryInfo queryCounters;
+    // Why render passes restart: each restart stores and reloads the
+    // attachments on a tiled GPU.
+    struct PassBreaks { uint64_t barrier = 0, target = 0, query = 0, reopen = 0; } passBreaks;
     MetalDisplayPrecisionInfo displayPrecisionCounters;
     std::set<std::string> rejectionReports;
 
@@ -1609,6 +1612,8 @@ struct EnginePreviewVulkan::Impl {
             image.access |= access;
             return;
         }
+        if (pass.open)
+            ++passBreaks.barrier;
         endPass();
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcAccessMask = image.written ? image.access : 0;
@@ -1715,6 +1720,12 @@ struct EnginePreviewVulkan::Impl {
         if (pass.open && pass.color == color && pass.depth == depth && pass.layer == 0 && pass.general == general &&
             (activeQuery == SIZE_MAX ? !pass.query : pass.query))
             return;
+        if (!pass.open)
+            ++passBreaks.reopen;
+        else if (pass.color == color && pass.depth == depth && pass.layer == 0 && pass.general == general)
+            ++passBreaks.query;
+        else
+            ++passBreaks.target;
         openPass({color, 0, VK_ATTACHMENT_LOAD_OP_LOAD, {}}, {depth, 0, VK_ATTACHMENT_LOAD_OP_LOAD, {}},
                  VK_ATTACHMENT_LOAD_OP_LOAD, general, true);
     }
@@ -3822,7 +3833,8 @@ return color;
                      "uploads=%llu bc1=%llu bc3=%llu bcBytes=%llu constantUploads=%llu constantBytes=%llu "
                      "constantSkips=%llu textureBinds=%llu stateBindings=%llu renderPasses=%llu querySegments=%llu "
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
-                     "vertexCache=%zu indexCache=%zu transientGeometry=%llu\n",
+                     "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
+                     "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -3832,7 +3844,9 @@ return color;
                      (unsigned long long)queryCounters.renderEncoders, (unsigned long long)queryCounters.segments,
                      imageBytes, imageAllocatedBytes, (unsigned long long)allocator.allocatedBytes,
                      (unsigned long long)allocator.blockBytes, (unsigned long long)allocator.dedicatedCount,
-                     vertices.size(), indices.size(), (unsigned long long)transientUploads);
+                     vertices.size(), indices.size(), (unsigned long long)transientUploads,
+                     (unsigned long long)passBreaks.barrier, (unsigned long long)passBreaks.target,
+                     (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen);
     }
 };
 
