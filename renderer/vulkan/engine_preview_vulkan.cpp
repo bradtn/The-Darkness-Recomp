@@ -8,6 +8,7 @@
 #include "renderer/engine/scaled_post_filters.h"
 #include "renderer/engine/subtitle_font.h"
 #include "renderer/engine/world_mesh.h"
+#include "renderer/d3d11/world_constant_ranges.h"
 #include "renderer/metal/geometry_lru.h"
 #include "runtime/native/graphics_settings.h"
 #include "runtime/native/input.h"
@@ -18,6 +19,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -864,8 +866,18 @@ struct EnginePreviewVulkan::Impl {
         size_t size = 0;
         uint32_t offset = 0;
         bool valid = false;
+        // Rows of the bound block that hold real data. A sparse bank upload
+        // writes only the rows its shader reads; the rest are stale.
+        std::bitset<256> written;
     };
     std::array<UniformCache, uniformCount> uniformCache;
+    const bool sparseBankUploads = [] {
+        const char *value = std::getenv("DARK_VULKAN_SPARSE_BANK");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    WorldConstantRanges bankPlan = WorldConstantRanges::full();
+    Native::WorldVertexOptions planOptions{};
+    std::array<std::array<uint32_t, 4>, 9> planReferences{};
     std::array<uint32_t, uniformCount> uniformOffsets{}, boundOffsets{};
     VkDescriptorSet boundUniformSet = VK_NULL_HANDLE;
     struct ResourceKey {
@@ -2802,6 +2814,52 @@ return color;
             cache.valid = false;
         boundUniformSet = VK_NULL_HANDLE; // Offsets now refer to another buffer.
     }
+    // The vertex bank is 4 KiB per draw, but a shader reads only the rows its
+    // plan names (the same conservative plan the D3D11 renderer uses). Upload
+    // and compare just those rows; unread rows of the block stay stale.
+    void uniformBankRows(Uniform slot, const std::array<Native::EngineVector, 256> &vectors,
+                         const WorldConstantRanges &plan) {
+        auto &cache = uniformCache[slot];
+        auto *cached = reinterpret_cast<Native::EngineVector *>(cache.bytes.data());
+        if (cache.valid && cache.size == sizeof(vectors)) {
+            bool same = true;
+            for (unsigned i = 0; same && i < plan.count; ++i) {
+                const auto r = plan.ranges[i];
+                for (unsigned row = r.first; row < unsigned(r.first + r.count); ++row)
+                    if (!cache.written[row]) {
+                        same = false;
+                        break;
+                    }
+                same = same && !std::memcmp(cached + r.first, vectors.data() + r.first,
+                                            size_t(r.count) * sizeof(Native::EngineVector));
+            }
+            if (same) {
+                ++constantSkips;
+                return;
+            }
+        }
+        auto &f = *current;
+        const auto offset = alignUp(f.uniformOffset, uniformAlignment());
+        auto *destination = reinterpret_cast<Native::EngineVector *>(f.uniforms[f.uniformChunk].buffer->mapped() + offset);
+        cache.written.reset();
+        size_t bytes = 0;
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto r = plan.ranges[i];
+            const size_t n = size_t(r.count) * sizeof(Native::EngineVector);
+            std::memcpy(destination + r.first, vectors.data() + r.first, n);
+            std::memcpy(cached + r.first, vectors.data() + r.first, n);
+            for (unsigned row = r.first; row < unsigned(r.first + r.count); ++row)
+                cache.written.set(row);
+            bytes += n;
+        }
+        f.uniformOffset = offset + uniformRanges[slot];
+        cache.size = sizeof(vectors);
+        cache.offset = uint32_t(offset);
+        cache.valid = true;
+        uniformOffsets[slot] = uint32_t(offset);
+        ++constantUploads;
+        constantBytes += bytes;
+    }
     bool allocateUniformSet(UniformChunk &chunk) {
         VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         info.descriptorPool = uniformPools.back();
@@ -2828,6 +2886,7 @@ return color;
         cache.size = size;
         cache.offset = uint32_t(offset);
         cache.valid = true;
+        cache.written.set();
         uniformOffsets[slot] = uint32_t(offset);
         ++constantUploads;
         constantBytes += size;
@@ -3287,7 +3346,15 @@ return color;
         }
         worldStateValid = true;
         beginUniforms();
-        uniform(vBank, draw.constants.vectors.data(), sizeof(draw.constants.vectors));
+        if (sparseBankUploads && clipMode == 0 && !draw.options.weights) {
+            if (draw.options != planOptions || draw.constants.references != planReferences) {
+                bankPlan = worldConstantRanges(draw.options, draw.constants.references);
+                planOptions = draw.options;
+                planReferences = draw.constants.references;
+            }
+            uniformBankRows(vBank, draw.constants.vectors, bankPlan);
+        } else
+            uniform(vBank, draw.constants.vectors.data(), sizeof(draw.constants.vectors));
         uniform(vRefs, draw.constants.references.data(), sizeof(draw.constants.references));
         const std::array<Native::EngineVector, 2> viewportConstants{draw.depthRange, Native::EngineVector{1, 0, 0, 0}};
         uniform(vViewport, viewportConstants.data(), sizeof(viewportConstants));
