@@ -1161,6 +1161,96 @@ thread_local GuestReadLeaseState guestReadLease;
 std::map<uintptr_t, Region> regions;
 std::map<uintptr_t, size_t> reservations;
 constexpr size_t guestPage = 4096;
+// ANDROID: lock-free readability for guest reads. Every render capture read
+// took memoryMutex (a mutex inside libc++'s shared_mutex) and searched the
+// region map; on the Thor that was a fifth of the game thread. One byte per
+// 4 KiB page of the guest reservation says "committed and readable". A reader
+// raises its own flag, checks the bytes, copies, lowers the flag; a writer
+// that may remove access clears the bytes, then waits for raised flags before
+// changing the mapping (Dekker ordering through seq_cst fences).
+bool fastGuestReadsEnabled() {
+    const char *value = std::getenv("DARK_ANDROID_FAST_GUEST_READS");
+    return !value || std::strcmp(value, "0") != 0;
+}
+std::atomic<uint8_t> *readableTable = nullptr;
+uintptr_t readableBegin = 0, readableEnd = 0;
+struct alignas(64) ReaderSlot {
+    std::atomic<int> active{0};
+};
+std::mutex readerSlotsMutex;
+std::deque<ReaderSlot> readerSlots; // Never shrinks: slots outlive their threads.
+std::atomic<size_t> readerSlotCount{0};
+ReaderSlot &readerSlot() {
+    thread_local ReaderSlot *slot = [] {
+        std::lock_guard lock(readerSlotsMutex);
+        auto &created = readerSlots.emplace_back();
+        readerSlotCount.store(readerSlots.size(), std::memory_order_release);
+        return &created;
+    }();
+    return *slot;
+}
+bool readableProtection(const Region &r) {
+    const auto protection = r.protect & 0xff;
+    return r.state == MEM_COMMIT && !(r.protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+           (protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+            protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
+            protection == PAGE_EXECUTE_WRITECOPY);
+}
+// Caller holds memoryMutex exclusively. Before access in [begin, end) may shrink.
+void revokeReadable(uintptr_t begin, uintptr_t end) {
+    if (!readableTable)
+        return;
+    begin = std::max(begin, readableBegin);
+    end = std::min(end, readableEnd);
+    if (begin >= end)
+        return;
+    for (uintptr_t p = alignDown(begin, guestPage); p < end; p += guestPage)
+        readableTable[(p - readableBegin) / guestPage].store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::unique_lock lock(readerSlotsMutex);
+    for (auto &slot : readerSlots)
+        while (slot.active.load(std::memory_order_seq_cst))
+            std::this_thread::yield();
+}
+// Caller holds memoryMutex exclusively. After the mapping for [begin, end) changed.
+void publishReadable(uintptr_t begin, uintptr_t end) {
+    if (!readableTable)
+        return;
+    begin = std::max(alignDown(begin, guestPage), readableBegin);
+    end = std::min(end, readableEnd);
+    for (uintptr_t p = begin; p < end; p += guestPage) {
+        auto it = regions.upper_bound(p);
+        bool readable = false;
+        if (it != regions.begin()) {
+            --it;
+            // Readable only if one region covers the whole page.
+            readable = p + guestPage <= it->second.end && readableProtection(it->second);
+        }
+        readableTable[(p - readableBegin) / guestPage].store(readable, std::memory_order_release);
+    }
+}
+bool fastGuestRead(uint8_t *base, uint64_t address, void *output, size_t size) noexcept {
+    if (!readableTable || !size)
+        return false;
+    const uint64_t boundary = address < 0xe0000000ull ? 0xe0000000ull : address < 0xfffff000ull ? 0xfffff000ull : 0x100000000ull;
+    if (address >= 0x100000000ull || size > boundary - address)
+        return false;
+    const auto pointer = reinterpret_cast<uintptr_t>(DarkMacGuestPointer(base, uint32_t(address)));
+    if (pointer < readableBegin || pointer + size > readableEnd)
+        return false;
+    auto &slot = readerSlot();
+    slot.active.store(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const size_t first = (pointer - readableBegin) / guestPage, last = (pointer + size - 1 - readableBegin) / guestPage;
+    for (size_t page = first; page <= last; ++page)
+        if (!readableTable[page].load(std::memory_order_relaxed)) {
+            slot.active.store(0, std::memory_order_release);
+            return false;
+        }
+    std::memcpy(output, reinterpret_cast<const void *>(pointer), size);
+    slot.active.store(0, std::memory_order_release);
+    return true;
+}
 uintptr_t alignDown(uintptr_t p, size_t a) { return p & ~(a - 1); }
 uintptr_t alignUp(uintptr_t p, size_t a) { return (p + a - 1) & ~(a - 1); }
 int posixProtection(DWORD p) {
@@ -1363,8 +1453,21 @@ void *VirtualAlloc(void *pointer, size_t bytes, DWORD flags, DWORD protection) {
         regions[begin] = {end, begin, (flags & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE,
                           (flags & MEM_COMMIT) ? protection : PAGE_NOACCESS};
         reservations[begin] = size;
+        if (!readableTable && size >= (size_t(1) << 32) && fastGuestReadsEnabled()) {
+            // The guest address space: readers start using the table only once
+            // its bounds are set, and it lives as long as the process.
+            readableTable = new std::atomic<uint8_t>[size / guestPage]();
+            readableBegin = begin;
+            readableEnd = end;
+        }
+        publishReadable(begin, end);
         return p;
     }
+    revokeReadable(begin, end);
+    struct Publish {
+        uintptr_t b, e;
+        ~Publish() { publishReadable(b, e); }
+    } publish{begin, end};
     if (!(flags & MEM_COMMIT) || !pointer || !updateMemory(begin, end, MEM_COMMIT, protection))
         return nullptr;
     if (!applyHostProtection(begin, end))
@@ -1378,6 +1481,7 @@ BOOL VirtualFree(void *p, size_t bytes, DWORD flags) {
         auto found = reservations.find(begin);
         if (found == reservations.end())
             return fail(EINVAL);
+        revokeReadable(begin, begin + found->second);
         if (munmap(p, found->second))
             return fail(errno);
         const uintptr_t end = begin + found->second;
@@ -1388,6 +1492,11 @@ BOOL VirtualFree(void *p, size_t bytes, DWORD flags) {
     }
     uintptr_t end = alignUp(begin + bytes, guestPage);
     begin = alignDown(begin, guestPage);
+    revokeReadable(begin, end);
+    struct Publish {
+        uintptr_t b, e;
+        ~Publish() { publishReadable(b, e); }
+    } publish{begin, end};
     if (!(flags & MEM_DECOMMIT) || !updateMemory(begin, end, MEM_RESERVE, PAGE_NOACCESS))
         return fail(EINVAL);
     return applyHostProtection(begin, end);
@@ -1405,6 +1514,11 @@ BOOL VirtualProtect(void *p, size_t bytes, DWORD protection, DWORD *previous) {
         return fail(EINVAL);
     if (previous)
         *previous = it->second.protect;
+    revokeReadable(begin, end);
+    struct Publish {
+        uintptr_t b, e;
+        ~Publish() { publishReadable(b, e); }
+    } publish{begin, end};
     if (!updateMemory(begin, end, MEM_COMMIT, protection))
         return fail(EINVAL);
     return applyHostProtection(begin, end);
@@ -1560,6 +1674,8 @@ __attribute__((noinline)) bool readGuestMemoryGeneric(uint8_t *base, uint64_t ad
 } // namespace
 
 bool DarkMacReadGuestMemory(uint8_t *base, uint64_t address, void *output, size_t size) noexcept {
+    if (output && fastGuestRead(base, address, output, size))
+        return true;
     if (!DarkMacCachedFullReadWrapperEnabled())
         return readGuestMemoryGeneric(base, address, output, size);
     constexpr uint64_t guestEnd = 0x100000000ull;
