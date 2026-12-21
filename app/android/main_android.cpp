@@ -717,6 +717,8 @@ void rumbleTick() {
     if (shaders) {
         const auto start = std::chrono::steady_clock::now();
         try {
+            if (!std::getenv("DARK_VULKAN_DUMP_DIR") && state.app && state.app->activity->externalDataPath)
+                setenv("DARK_VULKAN_DUMP_DIR", state.app->activity->externalDataPath, 0);
             const uint32_t programs = EnginePreviewVulkan::validateShaders();
             std::printf("[VulkanSmoke] shaders PASS: %u programs in %.1f s\n", programs,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());

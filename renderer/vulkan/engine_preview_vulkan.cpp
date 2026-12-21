@@ -516,6 +516,7 @@ struct EnginePreviewVulkan::Impl {
     VkDescriptorSetLayout uniformSetLayout = VK_NULL_HANDLE, resourceSetLayout = VK_NULL_HANDLE,
                           nativeSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout worldLayout = VK_NULL_HANDLE, nativeLayout = VK_NULL_HANDLE;
+    bool keepSpirv = false;
     std::vector<VkDescriptorPool> uniformPools;
     std::vector<VkShaderModule> modules;
 
@@ -571,6 +572,7 @@ struct EnginePreviewVulkan::Impl {
         uint16_t varyingMask = 0x1ff;
         bool mayDiscard = false, world = false;
         std::string label; // for pipeline failure reports
+        std::vector<uint32_t> spirv; // kept only while validating
     };
     std::unordered_map<VertexKey, Shader, ByteKeyHash> vertexShaders;
     std::unordered_map<FragmentKey, Shader, FragmentHash> fragmentShaders;
@@ -1574,6 +1576,8 @@ struct EnginePreviewVulkan::Impl {
         }
         Shader shader;
         shader.module = createModule(translated.spirv);
+        if (keepSpirv)
+            shader.spirv = translated.spirv;
         shader.entry = translated.entry;
         shader.textures = translated.textures;
         shader.cubes = translated.cubes;
@@ -3695,6 +3699,8 @@ void EnginePreviewVulkan::inspectNextWorldFrame() {
 }
 uint32_t EnginePreviewVulkan::validateShaders() {
     Impl renderer(nullptr, 64, 64, 1, MetalDisplayPrecision::Compatibility8);
+    const char *dumpDir = std::getenv("DARK_VULKAN_DUMP_DIR");
+    renderer.keepSpirv = dumpDir && *dumpDir;
     for (const auto &source : worldFragmentSources) {
         Native::WorldDraw draw;
         draw.fragmentName = source.name;
@@ -3771,6 +3777,28 @@ uint32_t EnginePreviewVulkan::validateShaders() {
                                      blended)),
                          int(attempt(vs, &fragment, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, opaque)));
         }
+        std::string vertexReport;
+        unsigned vertexOk = 0, vertexFail = 0, dumpedOk = 0, dumpedFail = 0;
+        for (auto &[key, vertex] : renderer.vertexShaders) {
+            const bool ok = attempt(vertex, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended);
+            (ok ? vertexOk : vertexFail)++;
+            const unsigned mask = unsigned(key[39] | (key[40] << 8));
+            if (ok && vertexOk <= 24) {
+                char line[64];
+                std::snprintf(line, sizeof line, " %s/w%u/m%03x", vertex.label.c_str(), unsigned(key[0]), mask);
+                vertexReport += line;
+            }
+            auto &dumped = ok ? dumpedOk : dumpedFail;
+            if (renderer.keepSpirv && !vertex.spirv.empty() && dumped < 3) {
+                const std::string name = std::string(dumpDir) + "/vs-" + (ok ? "ok-" : "fail-") +
+                                         std::to_string(dumped++) + "-m" + std::to_string(mask) + ".spv";
+                if (std::FILE *f = std::fopen(name.c_str(), "wb")) {
+                    std::fwrite(vertex.spirv.data(), 4, vertex.spirv.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
+        std::fprintf(stderr, "[VulkanVertexOnly] ok=%u fail=%u passing:%s\n", vertexOk, vertexFail, vertexReport.c_str());
         std::sort(failures.begin(), failures.end());
         std::string list;
         for (size_t i = 0; i < failures.size() && i < 60; ++i)
