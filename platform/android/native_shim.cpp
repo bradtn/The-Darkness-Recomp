@@ -1174,6 +1174,26 @@ bool fastGuestReadsEnabled() {
     const char *value = std::getenv("DARK_ANDROID_FAST_GUEST_READS");
     return !value || std::strcmp(value, "0") != 0;
 }
+// Asymmetric fence: readers use a compiler barrier only and the rare writer
+// forces a barrier on every thread with membarrier(2). Without it, readers
+// fall back to a full fence, which costs ~11% of the Thor's game thread.
+bool membarrierReady = [] {
+    constexpr int query = 0, privateExpedited = 1 << 3, registerPrivateExpedited = 1 << 4;
+    const long supported = syscall(__NR_membarrier, query, 0);
+    return supported > 0 && (supported & privateExpedited) &&
+           syscall(__NR_membarrier, registerPrivateExpedited, 0) == 0;
+}();
+inline void readerFence() noexcept {
+    if (membarrierReady)
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+void writerFence() noexcept {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (membarrierReady)
+        syscall(__NR_membarrier, 1 << 3, 0);
+}
 std::atomic<uint8_t> *readableTable = nullptr;
 uintptr_t readableBegin = 0, readableEnd = 0;
 struct alignas(64) ReaderSlot {
@@ -1208,7 +1228,7 @@ void revokeReadable(uintptr_t begin, uintptr_t end) {
         return;
     for (uintptr_t p = alignDown(begin, guestPage); p < end; p += guestPage)
         readableTable[(p - readableBegin) / guestPage].store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    writerFence();
     std::unique_lock lock(readerSlotsMutex);
     for (auto &slot : readerSlots)
         while (slot.active.load(std::memory_order_seq_cst))
@@ -1240,10 +1260,18 @@ bool fastGuestRead(uint8_t *base, uint64_t address, void *output, size_t size) n
     const auto pointer = reinterpret_cast<uintptr_t>(DarkMacGuestPointer(base, uint32_t(address)));
     if (pointer < readableBegin || pointer + size > readableEnd)
         return false;
+    const size_t first = (pointer - readableBegin) / guestPage, last = (pointer + size - 1 - readableBegin) / guestPage;
+    if (guestReadLease.depth) {
+        // The lease holds memoryMutex shared: no writer can change mappings.
+        for (size_t page = first; page <= last; ++page)
+            if (!readableTable[page].load(std::memory_order_relaxed))
+                return false;
+        std::memcpy(output, reinterpret_cast<const void *>(pointer), size);
+        return true;
+    }
     auto &slot = readerSlot();
     slot.active.store(1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    const size_t first = (pointer - readableBegin) / guestPage, last = (pointer + size - 1 - readableBegin) / guestPage;
+    readerFence();
     for (size_t page = first; page <= last; ++page)
         if (!readableTable[page].load(std::memory_order_relaxed)) {
             slot.active.store(0, std::memory_order_release);
