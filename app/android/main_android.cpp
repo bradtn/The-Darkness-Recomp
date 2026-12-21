@@ -1,0 +1,973 @@
+// NativeActivity shell for Android arm64. Mirrors app/macos/main.mm: the same
+// settings, runtime start and frame loop, with EnginePreviewVulkan presenting
+// to the activity's ANativeWindow and the gamepad fed to the XInput bridge in
+// platform/android. Intent extras (adb shell am start ... --es KEY VALUE):
+//   smoke=1        render one red quad, read it back, log PASS/FAIL and exit
+//   smoke=shaders  as smoke=1, then compile every shader permutation
+//   game=PATH      game directory (default.xex, Content, System)
+//   env=A=1;B=2    environment variables applied before anything starts
+#include "runtime/native/runtime.h"
+#include "runtime/native/audio_driver.h"
+#include "runtime/native/developer_tools.h"
+#include "runtime/native/display_mode.h"
+#include "runtime/native/draw_distance.h"
+#include "runtime/native/fov_settings.h"
+#include "runtime/native/graphics_settings.h"
+#include "runtime/native/input.h"
+#include "runtime/native/keyboard_menu.h"
+#include "runtime/native/language_settings.h"
+#include "runtime/native/menu_pointer.h"
+#include "runtime/native/movement_settings.h"
+#include "runtime/native/storage.h"
+#include "runtime/native/user_data_paths.h"
+#include "runtime/native/video_settings_menu.h"
+#include "renderer/engine/scene_work.h"
+#include "renderer/engine/simple_mesh.h"
+#include "renderer/engine/world_mesh.h"
+#include "renderer/vulkan/engine_preview_vulkan.h"
+#include "app/windows/display_options.h"
+#include "app/windows/display_settings.h"
+#include "app/windows/keyboard_settings.h"
+#include "app/windows/mouse_settings.h"
+#include "android_shim.h"
+#include "Xinput.h"
+#include <android/asset_manager.h>
+#include <android/keycodes.h>
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_window.h>
+#include <android/window.h>
+#include <android_native_app_glue.h>
+#include <jni.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace DarkRecomp;
+using namespace DarkRecomp::Native;
+namespace fs = std::filesystem;
+
+namespace {
+constexpr const char *kTag = "DarkRecomp";
+
+// ---- Logging: the shared code writes to stdout/stderr, which Android drops.
+void redirectStdioToLogcat() {
+    static bool started = false;
+    if (started) return;
+    started = true;
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IOLBF, 0);
+    dup2(fds[1], STDOUT_FILENO);
+    dup2(fds[1], STDERR_FILENO);
+    close(fds[1]);
+    std::thread([fd = fds[0]] {
+        std::string line;
+        char buffer[4096];
+        for (;;) {
+            const ssize_t n = read(fd, buffer, sizeof buffer);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            for (ssize_t i = 0; i < n; ++i) {
+                // logcat truncates near 4 KiB; flush long lines in pieces.
+                if (buffer[i] == '\n' || line.size() >= 3800) {
+                    if (!line.empty()) __android_log_write(ANDROID_LOG_INFO, kTag, line.c_str());
+                    line.clear();
+                    if (buffer[i] == '\n') continue;
+                }
+                line.push_back(buffer[i]);
+            }
+        }
+    }).detach();
+}
+
+// ---- UI thread. NativeActivity runs android_main on its own thread, but
+// window decoration, dialogs and anything else touching Views must run on
+// the activity's main looper. DarkActivity_onCreate (the manifest's
+// android.app.func_name) runs there and registers a pipe with that looper;
+// any thread posts a one-byte command to it.
+enum UiCommand : uint8_t { UiImmersive = 1, UiError, UiRumble, UiDevices };
+struct UiState {
+    ANativeActivity *activity = nullptr;
+    int pipe[2] = {-1, -1};
+    std::mutex mutex;
+    std::string error;
+    std::set<int32_t> pendingDevices;
+    std::map<int32_t, int32_t> vendors; // device id -> USB vendor id
+    // Intent extras, read on the UI thread before android_main starts.
+    std::string smoke, game, env;
+} ui;
+std::atomic<uint32_t> rumbleLevel{0}; // (low << 16) | high, 0..65535 each
+
+void postUi(UiCommand command) {
+    if (ui.pipe[1] < 0) return;
+    const uint8_t byte = command;
+    while (write(ui.pipe[1], &byte, 1) < 0 && errno == EINTR) {
+    }
+}
+
+bool jniFailed(JNIEnv *env, const char *what) {
+    if (!env->ExceptionCheck()) return false;
+    env->ExceptionDescribe(); // Java stack trace to logcat.
+    env->ExceptionClear();
+    __android_log_print(ANDROID_LOG_WARN, kTag, "[Activity] %s failed", what);
+    return true;
+}
+
+std::string intentExtra(JNIEnv *env, jobject activity, const char *name) {
+    std::string result;
+    jclass activityClass = env->GetObjectClass(activity);
+    jmethodID getIntent = env->GetMethodID(activityClass, "getIntent", "()Landroid/content/Intent;");
+    jobject intent = getIntent ? env->CallObjectMethod(activity, getIntent) : nullptr;
+    if (jniFailed(env, "getIntent") || !intent) return result;
+    jclass intentClass = env->GetObjectClass(intent);
+    jmethodID getStringExtra = env->GetMethodID(intentClass, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;");
+    jstring key = env->NewStringUTF(name);
+    auto value = static_cast<jstring>(env->CallObjectMethod(intent, getStringExtra, key));
+    if (!jniFailed(env, "getStringExtra") && value) {
+        const char *chars = env->GetStringUTFChars(value, nullptr);
+        result = chars ? chars : "";
+        env->ReleaseStringUTFChars(value, chars);
+        env->DeleteLocalRef(value);
+    }
+    env->DeleteLocalRef(key);
+    env->DeleteLocalRef(intentClass);
+    env->DeleteLocalRef(intent);
+    env->DeleteLocalRef(activityClass);
+    return result;
+}
+
+void applyImmersive(JNIEnv *env, jobject activity) {
+    // Sticky immersive: no status or navigation bar; a swipe shows them briefly.
+    constexpr jint flags = 0x1000 /*IMMERSIVE_STICKY*/ | 0x0004 /*FULLSCREEN*/ | 0x0002 /*HIDE_NAVIGATION*/ |
+                           0x0400 /*LAYOUT_FULLSCREEN*/ | 0x0200 /*LAYOUT_HIDE_NAVIGATION*/ | 0x0100 /*LAYOUT_STABLE*/;
+    jclass activityClass = env->GetObjectClass(activity);
+    jobject window = env->CallObjectMethod(activity, env->GetMethodID(activityClass, "getWindow", "()Landroid/view/Window;"));
+    if (jniFailed(env, "getWindow") || !window) return;
+    jclass windowClass = env->GetObjectClass(window);
+    jobject decor = env->CallObjectMethod(window, env->GetMethodID(windowClass, "getDecorView", "()Landroid/view/View;"));
+    if (!jniFailed(env, "getDecorView") && decor) {
+        jclass viewClass = env->GetObjectClass(decor);
+        env->CallVoidMethod(decor, env->GetMethodID(viewClass, "setSystemUiVisibility", "(I)V"), flags);
+        jniFailed(env, "setSystemUiVisibility");
+        env->DeleteLocalRef(viewClass);
+        env->DeleteLocalRef(decor);
+    }
+    env->DeleteLocalRef(windowClass);
+    env->DeleteLocalRef(window);
+    env->DeleteLocalRef(activityClass);
+}
+
+void showError(JNIEnv *env, jobject activity, const std::string &message) {
+    jclass builderClass = env->FindClass("android/app/AlertDialog$Builder");
+    if (jniFailed(env, "AlertDialog.Builder") || !builderClass) return;
+    jobject builder = env->NewObject(builderClass, env->GetMethodID(builderClass, "<init>", "(Landroid/content/Context;)V"), activity);
+    if (jniFailed(env, "AlertDialog.Builder()") || !builder) return;
+    const auto call = [&](const char *name, const char *signature, auto... args) {
+        jobject result = env->CallObjectMethod(builder, env->GetMethodID(builderClass, name, signature), args...);
+        if (!jniFailed(env, name) && result) env->DeleteLocalRef(result);
+    };
+    jstring title = env->NewStringUTF("The Darkness could not start");
+    jstring text = env->NewStringUTF(message.c_str());
+    call("setTitle", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;", title);
+    call("setMessage", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;", text);
+    call("setCancelable", "(Z)Landroid/app/AlertDialog$Builder;", jboolean(JNI_TRUE));
+    call("show", "()Landroid/app/AlertDialog;");
+    env->DeleteLocalRef(text);
+    env->DeleteLocalRef(title);
+    env->DeleteLocalRef(builder);
+    env->DeleteLocalRef(builderClass);
+}
+
+// The built-in Thor pad has no separate actuator; the device vibrator is it.
+// One-shot effects are refreshed by the main loop while the level is held.
+void applyRumble(JNIEnv *env, jobject activity) {
+    const uint32_t level = rumbleLevel.load(std::memory_order_acquire);
+    const uint32_t strongest = std::max(level >> 16, level & 0xffff);
+    jclass activityClass = env->GetObjectClass(activity);
+    jstring service = env->NewStringUTF("vibrator");
+    jobject vibrator = env->CallObjectMethod(activity,
+        env->GetMethodID(activityClass, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), service);
+    env->DeleteLocalRef(service);
+    env->DeleteLocalRef(activityClass);
+    if (jniFailed(env, "getSystemService(vibrator)") || !vibrator) return;
+    jclass vibratorClass = env->GetObjectClass(vibrator);
+    if (!strongest) {
+        env->CallVoidMethod(vibrator, env->GetMethodID(vibratorClass, "cancel", "()V"));
+        jniFailed(env, "Vibrator.cancel");
+    } else {
+        jclass effectClass = env->FindClass("android/os/VibrationEffect");
+        if (!jniFailed(env, "VibrationEffect") && effectClass) {
+            const jint amplitude = jint(std::clamp<uint32_t>(strongest >> 8, 1, 255));
+            jobject effect = env->CallStaticObjectMethod(effectClass,
+                env->GetStaticMethodID(effectClass, "createOneShot", "(JI)Landroid/os/VibrationEffect;"), jlong(1500), amplitude);
+            if (!jniFailed(env, "createOneShot") && effect) {
+                env->CallVoidMethod(vibrator, env->GetMethodID(vibratorClass, "vibrate", "(Landroid/os/VibrationEffect;)V"), effect);
+                jniFailed(env, "Vibrator.vibrate");
+                env->DeleteLocalRef(effect);
+            }
+            env->DeleteLocalRef(effectClass);
+        }
+    }
+    env->DeleteLocalRef(vibratorClass);
+    env->DeleteLocalRef(vibrator);
+}
+
+int32_t vendorId(JNIEnv *env, int32_t deviceId) {
+    jclass deviceClass = env->FindClass("android/view/InputDevice");
+    if (jniFailed(env, "InputDevice") || !deviceClass) return 0;
+    jobject device = env->CallStaticObjectMethod(deviceClass,
+        env->GetStaticMethodID(deviceClass, "getDevice", "(I)Landroid/view/InputDevice;"), jint(deviceId));
+    int32_t vendor = 0;
+    if (!jniFailed(env, "InputDevice.getDevice") && device) {
+        vendor = env->CallIntMethod(device, env->GetMethodID(deviceClass, "getVendorId", "()I"));
+        if (jniFailed(env, "InputDevice.getVendorId")) vendor = 0;
+        env->DeleteLocalRef(device);
+    }
+    env->DeleteLocalRef(deviceClass);
+    return vendor;
+}
+
+// Attached gamepads at startup, so the game sees a controller before the
+// first button press: InputDevice ids whose sources include GAMEPAD or JOYSTICK.
+std::vector<int32_t> attachedGamepads(JNIEnv *env) {
+    std::vector<int32_t> result;
+    jclass deviceClass = env->FindClass("android/view/InputDevice");
+    if (jniFailed(env, "InputDevice") || !deviceClass) return result;
+    auto ids = static_cast<jintArray>(env->CallStaticObjectMethod(deviceClass,
+        env->GetStaticMethodID(deviceClass, "getDeviceIds", "()[I")));
+    if (!jniFailed(env, "InputDevice.getDeviceIds") && ids) {
+        const jsize count = env->GetArrayLength(ids);
+        std::vector<jint> values(static_cast<size_t>(count));
+        env->GetIntArrayRegion(ids, 0, count, values.data());
+        const jmethodID getDevice = env->GetStaticMethodID(deviceClass, "getDevice", "(I)Landroid/view/InputDevice;");
+        const jmethodID getSources = env->GetMethodID(deviceClass, "getSources", "()I");
+        for (const jint id : values) {
+            jobject device = env->CallStaticObjectMethod(deviceClass, getDevice, id);
+            if (jniFailed(env, "InputDevice.getDevice") || !device) continue;
+            const jint sources = env->CallIntMethod(device, getSources);
+            if (!jniFailed(env, "InputDevice.getSources") &&
+                ((sources & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD ||
+                 (sources & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK))
+                result.push_back(id);
+            env->DeleteLocalRef(device);
+        }
+        env->DeleteLocalRef(ids);
+    }
+    env->DeleteLocalRef(deviceClass);
+    return result;
+}
+
+int uiCallback(int fd, int, void *) {
+    uint8_t command;
+    while (read(fd, &command, 1) == 1) {
+        JNIEnv *env = ui.activity->env; // The UI thread's own env.
+        jobject activity = ui.activity->clazz;
+        switch (command) {
+        case UiImmersive:
+            applyImmersive(env, activity);
+            break;
+        case UiError: {
+            std::string message;
+            {
+                std::lock_guard lock(ui.mutex);
+                message = ui.error;
+            }
+            showError(env, activity, message);
+            break;
+        }
+        case UiRumble:
+            applyRumble(env, activity);
+            break;
+        case UiDevices: {
+            std::set<int32_t> pending;
+            {
+                std::lock_guard lock(ui.mutex);
+                pending.swap(ui.pendingDevices);
+            }
+            for (const int32_t id : pending) {
+                const int32_t vendor = vendorId(env, id);
+                std::lock_guard lock(ui.mutex);
+                ui.vendors[id] = vendor;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return 1; // Keep the callback registered.
+}
+
+void reportError(const std::string &message) {
+    std::fprintf(stderr, "[Fatal] %s\n", message.c_str());
+    {
+        std::lock_guard lock(ui.mutex);
+        ui.error = message;
+    }
+    postUi(UiError);
+}
+
+// ---- Gamepad: every pad feeds XInput user 0 (one player).
+struct Gamepad {
+    uint16_t keyButtons = 0, hatButtons = 0;
+    float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    bool l2 = false, r2 = false, connected = false, playStation = false;
+    int32_t lastDevice = -1;
+} pad;
+
+int16_t stick(float value) {
+    return int16_t(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
+}
+uint8_t trigger(float value, bool digital) {
+    return digital ? 255 : uint8_t(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+}
+void publishGamepad() {
+    DarkAndroidGamepadState state;
+    state.connected = pad.connected;
+    state.playStation = pad.playStation;
+    state.buttons = pad.keyButtons | pad.hatButtons;
+    state.lx = stick(pad.lx);
+    state.ly = stick(-pad.ly); // Android Y grows downward; XInput Y is up.
+    state.rx = stick(pad.rx);
+    state.ry = stick(-pad.ry);
+    state.leftTrigger = trigger(pad.lt, pad.l2);
+    state.rightTrigger = trigger(pad.rt, pad.r2);
+    DarkAndroidSetGamepadState(0, state);
+}
+void noteDevice(int32_t device) {
+    pad.connected = true;
+    if (device == pad.lastDevice) return;
+    pad.lastDevice = device;
+    std::optional<int32_t> vendor;
+    {
+        std::lock_guard lock(ui.mutex);
+        if (auto found = ui.vendors.find(device); found != ui.vendors.end())
+            vendor = found->second;
+        else
+            ui.pendingDevices.insert(device);
+    }
+    if (vendor)
+        pad.playStation = *vendor == 0x054c;
+    else
+        postUi(UiDevices);
+}
+
+bool gamepadSource(int32_t source) {
+    return (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD ||
+           (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
+           (source & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD;
+}
+uint16_t gamepadButton(int32_t key, bool fromPad) {
+    switch (key) {
+    case AKEYCODE_BUTTON_A: return XINPUT_GAMEPAD_A;
+    case AKEYCODE_BUTTON_B: return XINPUT_GAMEPAD_B;
+    case AKEYCODE_BUTTON_X: return XINPUT_GAMEPAD_X;
+    case AKEYCODE_BUTTON_Y: return XINPUT_GAMEPAD_Y;
+    case AKEYCODE_BUTTON_L1: return XINPUT_GAMEPAD_LEFT_SHOULDER;
+    case AKEYCODE_BUTTON_R1: return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    case AKEYCODE_BUTTON_THUMBL: return XINPUT_GAMEPAD_LEFT_THUMB;
+    case AKEYCODE_BUTTON_THUMBR: return XINPUT_GAMEPAD_RIGHT_THUMB;
+    case AKEYCODE_BUTTON_START: return XINPUT_GAMEPAD_START;
+    case AKEYCODE_BUTTON_SELECT: return XINPUT_GAMEPAD_BACK;
+    default: break;
+    }
+    if (!fromPad) return 0;
+    switch (key) {
+    // Pads that send BACK for their select button: the game's Back, never "leave the app".
+    case AKEYCODE_BACK: return XINPUT_GAMEPAD_BACK;
+    case AKEYCODE_DPAD_UP: return XINPUT_GAMEPAD_DPAD_UP;
+    case AKEYCODE_DPAD_DOWN: return XINPUT_GAMEPAD_DPAD_DOWN;
+    case AKEYCODE_DPAD_LEFT: return XINPUT_GAMEPAD_DPAD_LEFT;
+    case AKEYCODE_DPAD_RIGHT: return XINPUT_GAMEPAD_DPAD_RIGHT;
+    default: return 0;
+    }
+}
+unsigned virtualKey(int32_t key) {
+    if (key >= AKEYCODE_A && key <= AKEYCODE_Z) return 'A' + unsigned(key - AKEYCODE_A);
+    if (key >= AKEYCODE_0 && key <= AKEYCODE_9) return '0' + unsigned(key - AKEYCODE_0);
+    if (key >= AKEYCODE_F1 && key <= AKEYCODE_F12) return VK_F1 + unsigned(key - AKEYCODE_F1);
+    switch (key) {
+    case AKEYCODE_ENTER: case AKEYCODE_NUMPAD_ENTER: return VK_RETURN;
+    case AKEYCODE_ESCAPE: case AKEYCODE_BACK: return VK_ESCAPE;
+    case AKEYCODE_SPACE: return VK_SPACE;
+    case AKEYCODE_TAB: return VK_TAB;
+    case AKEYCODE_DEL: return VK_BACK;
+    case AKEYCODE_FORWARD_DEL: return VK_DELETE;
+    case AKEYCODE_DPAD_UP: return VK_UP;
+    case AKEYCODE_DPAD_DOWN: return VK_DOWN;
+    case AKEYCODE_DPAD_LEFT: return VK_LEFT;
+    case AKEYCODE_DPAD_RIGHT: return VK_RIGHT;
+    case AKEYCODE_SHIFT_LEFT: case AKEYCODE_SHIFT_RIGHT: return VK_SHIFT;
+    case AKEYCODE_CTRL_LEFT: case AKEYCODE_CTRL_RIGHT: return VK_CONTROL;
+    case AKEYCODE_ALT_LEFT: case AKEYCODE_ALT_RIGHT: return VK_MENU;
+    case AKEYCODE_MOVE_HOME: return VK_HOME;
+    case AKEYCODE_MOVE_END: return VK_END;
+    case AKEYCODE_PAGE_UP: return VK_PRIOR;
+    case AKEYCODE_PAGE_DOWN: return VK_NEXT;
+    default: return 0;
+    }
+}
+
+HWND inputWindow = nullptr;
+
+int32_t onInput(android_app *, AInputEvent *event) {
+    const int32_t source = AInputEvent_getSource(event);
+    const int32_t device = AInputEvent_getDeviceId(event);
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+        const int32_t key = AKeyEvent_getKeyCode(event), action = AKeyEvent_getAction(event);
+        if (action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_UP) return 0;
+        const bool down = action == AKEY_EVENT_ACTION_DOWN;
+        const bool fromPad = gamepadSource(source);
+        if (key == AKEYCODE_BUTTON_L2 || key == AKEYCODE_BUTTON_R2) {
+            (key == AKEYCODE_BUTTON_L2 ? pad.l2 : pad.r2) = down;
+            noteDevice(device);
+            publishGamepad();
+            return 1;
+        }
+        if (const uint16_t bit = gamepadButton(key, fromPad)) {
+            pad.keyButtons = down ? pad.keyButtons | bit : pad.keyButtons & ~bit;
+            noteDevice(device);
+            publishGamepad();
+            return 1;
+        }
+        if (const unsigned vk = virtualKey(key)) {
+            const LPARAM detail = AKeyEvent_getRepeatCount(event) > 0 ? LPARAM(1) << 30 : 0;
+            nativeInput().windowMessage(inputWindow, down ? WM_KEYDOWN : WM_KEYUP, vk, detail);
+            return 1; // Includes a stray BACK: Escape opens the game's menu, it does not close the app.
+        }
+        return 0; // Volume, home and the rest stay with the system.
+    }
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
+        ((source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
+         (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD)) {
+        const auto axis = [&](int32_t id) { return AMotionEvent_getAxisValue(event, id, 0); };
+        pad.lx = axis(AMOTION_EVENT_AXIS_X);
+        pad.ly = axis(AMOTION_EVENT_AXIS_Y);
+        // Most pads put the right stick on Z/RZ; some use RX/RY. Take the live pair.
+        const float z = axis(AMOTION_EVENT_AXIS_Z), rz = axis(AMOTION_EVENT_AXIS_RZ);
+        const float rx = axis(AMOTION_EVENT_AXIS_RX), ry = axis(AMOTION_EVENT_AXIS_RY);
+        const bool useR = std::fabs(rx) + std::fabs(ry) > std::fabs(z) + std::fabs(rz);
+        pad.rx = useR ? rx : z;
+        pad.ry = useR ? ry : rz;
+        pad.lt = std::max(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE));
+        pad.rt = std::max(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS));
+        const float hx = axis(AMOTION_EVENT_AXIS_HAT_X), hy = axis(AMOTION_EVENT_AXIS_HAT_Y);
+        pad.hatButtons = uint16_t((hx < -0.5f ? XINPUT_GAMEPAD_DPAD_LEFT : 0) | (hx > 0.5f ? XINPUT_GAMEPAD_DPAD_RIGHT : 0) |
+                                  (hy < -0.5f ? XINPUT_GAMEPAD_DPAD_UP : 0) | (hy > 0.5f ? XINPUT_GAMEPAD_DPAD_DOWN : 0));
+        noteDevice(device);
+        publishGamepad();
+        return 1;
+    }
+    return 0;
+}
+
+void onRumble(unsigned user, uint16_t low, uint16_t high) {
+    if (user == 0) rumbleLevel.store((uint32_t(low) << 16) | high, std::memory_order_release);
+}
+
+// ---- Files.
+// Bundled native assets (the PC menu and its archive) ship in the APK under
+// assets/native. The runtime looks for them next to the module path, and the
+// APK's lib directory is not a readable folder, so copy them to internal
+// storage and point the module path there.
+fs::path extractBundledAssets(AAssetManager *assets, const fs::path &internal) {
+    const fs::path directory = internal / "bundle";
+    std::error_code error;
+    fs::create_directories(directory, error);
+    AAssetDir *dir = AAssetManager_openDir(assets, "native");
+    if (!dir) return directory;
+    unsigned copied = 0, kept = 0;
+    while (const char *name = AAssetDir_getNextFileName(dir)) {
+        AAsset *asset = AAssetManager_open(assets, (std::string("native/") + name).c_str(), AASSET_MODE_STREAMING);
+        if (!asset) continue;
+        std::string data(size_t(AAsset_getLength64(asset)), '\0');
+        size_t offset = 0;
+        while (offset < data.size()) {
+            const int n = AAsset_read(asset, data.data() + offset, data.size() - offset);
+            if (n <= 0) break;
+            offset += size_t(n);
+        }
+        AAsset_close(asset);
+        if (offset != data.size()) {
+            std::fprintf(stderr, "[Assets] short read of %s\n", name);
+            continue;
+        }
+        const fs::path target = directory / name;
+        std::ifstream existing(target, std::ios::binary);
+        const std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+        if (existing && current == data) {
+            ++kept;
+            continue;
+        }
+        const fs::path temporary = target.string() + ".tmp";
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        output.write(data.data(), std::streamsize(data.size()));
+        output.close();
+        if (!output || std::rename(temporary.c_str(), target.c_str()) != 0) {
+            std::fprintf(stderr, "[Assets] cannot write %s\n", target.c_str());
+            continue;
+        }
+        ++copied;
+    }
+    AAssetDir_close(dir);
+    std::printf("[Assets] bundle=%s copied=%u unchanged=%u\n", directory.c_str(), copied, kept);
+    return directory;
+}
+
+std::optional<fs::path> findGame(const ANativeActivity *activity, std::string &report) {
+    std::vector<std::pair<fs::path, const char *>> candidates;
+    // An explicit choice wins over the default locations.
+    if (!ui.game.empty()) candidates.emplace_back(ui.game, "intent extra 'game'");
+    if (const char *env = std::getenv("DARK_GAME_DIR"); env && *env) candidates.emplace_back(env, "DARK_GAME_DIR");
+    if (activity->externalDataPath) candidates.emplace_back(fs::path(activity->externalDataPath) / "game", "app storage");
+    candidates.emplace_back("/data/local/tmp/darkness/game", "development copy");
+    for (const auto &[path, label] : candidates) {
+        const auto xex = path / "default.xex";
+        if (access(xex.c_str(), R_OK) == 0) {
+            std::printf("[Paths] game=%s (%s)\n", path.c_str(), label);
+            return path;
+        }
+        const int error = errno;
+        report += "\n- " + path.string() + ": " + std::strerror(error);
+        // adb-pushed files under /data/local/tmp belong to shell. An app needs
+        // o+x on every directory and o+r on every file, and SELinux may still
+        // refuse shell_data_file to apps; the app storage copy always works.
+        if (error == EACCES && path.string().starts_with("/data/local/tmp"))
+            report += " (run: adb shell chmod -R o+rX /data/local/tmp/darkness; if it still fails, copy the game to app storage)";
+    }
+    return std::nullopt;
+}
+
+void applyEnvironmentExtra(const std::string &text) {
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t end = std::min(text.find(';', start), text.size());
+        const std::string item = text.substr(start, end - start);
+        if (const size_t equals = item.find('='); equals != std::string::npos && equals > 0) {
+            setenv(item.substr(0, equals).c_str(), item.substr(equals + 1).c_str(), 1);
+            std::printf("[Env] %s\n", item.c_str());
+        }
+        start = end + 1;
+    }
+}
+
+SimpleMesh smokeQuad() {
+    SimpleMesh mesh;
+    mesh.projection = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    mesh.vertices = {{{-1, -1, 0.5f}, {0, 1}, {1, 0, 0, 1}},
+                     {{1, -1, 0.5f}, {1, 1}, {1, 0, 0, 1}},
+                     {{1, 1, 0.5f}, {1, 0}, {1, 0, 0, 1}},
+                     {{-1, 1, 0.5f}, {0, 0}, {1, 0, 0, 1}}};
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    auto image = std::make_shared<AlphaImage>();
+    image->width = image->height = 1;
+    image->pixels = {255};
+    mesh.texture = image;
+    mesh.opaque = true;
+    return mesh;
+}
+
+// ---- Activity state, touched only on the android_main thread.
+struct App {
+    android_app *app = nullptr;
+    std::unique_ptr<EnginePreviewVulkan> renderer;
+    bool resumed = false, focused = false, windowReady = false;
+    std::atomic<int> loadState{0}; // 0 idle, 1 loading, 2 loaded, 3 failed
+    std::string loadError;
+    bool guestStarted = false, failed = false;
+};
+App state;
+
+void focus(bool focused) {
+    state.focused = focused;
+    nativeInput().windowMessage(inputWindow, WM_ACTIVATEAPP, focused, 0);
+    nativeInput().windowMessage(inputWindow, focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
+}
+
+[[noreturn]] void shutdown(int code) {
+    std::puts("[Shutdown] beginning native shutdown.");
+    DarkAndroidSetRumbleCallback(nullptr);
+    rumbleLevel = 0;
+    nativeInput().shutdownControllers();
+    setPreviewFrameBackpressure(false);
+    if (state.renderer) {
+        state.renderer->waitForGpu();
+        state.renderer->printPerformance();
+    }
+    if (state.guestStarted) AudioRenderDriver::instance().shutdown();
+    std::fflush(nullptr);
+    // Guest worker threads own translated stacks until process teardown,
+    // and the runtime cannot start twice in one process.
+    std::_Exit(code);
+}
+
+void onCommand(android_app *app, int32_t command) {
+    switch (command) {
+    case APP_CMD_INIT_WINDOW:
+        state.windowReady = app->window != nullptr;
+        if (state.renderer && app->window) {
+            state.renderer->setWindow(app->window);
+            state.renderer->layoutPresentation();
+        }
+        break;
+    case APP_CMD_TERM_WINDOW:
+        // The glue releases the window right after this returns.
+        state.windowReady = false;
+        if (state.renderer) state.renderer->setWindow(nullptr);
+        break;
+    case APP_CMD_WINDOW_RESIZED:
+    case APP_CMD_CONFIG_CHANGED:
+    case APP_CMD_CONTENT_RECT_CHANGED:
+        if (state.renderer && state.windowReady) state.renderer->layoutPresentation();
+        break;
+    case APP_CMD_GAINED_FOCUS:
+        focus(true);
+        postUi(UiImmersive);
+        break;
+    case APP_CMD_LOST_FOCUS:
+        focus(false);
+        break;
+    case APP_CMD_RESUME:
+        state.resumed = true;
+        break;
+    case APP_CMD_PAUSE:
+        state.resumed = false;
+        break;
+    case APP_CMD_DESTROY:
+        shutdown(0);
+    default:
+        break;
+    }
+}
+
+// Drain the looper. timeoutMs < 0 blocks until an event arrives.
+void pollEvents(int timeoutMs) {
+    for (;;) {
+        int events = 0;
+        android_poll_source *source = nullptr;
+        const int ident = ALooper_pollOnce(timeoutMs, nullptr, &events, reinterpret_cast<void **>(&source));
+        if (ident < 0) return; // Timeout, wake or error: nothing more queued.
+        if (source) source->process(state.app, source);
+        if (state.app->destroyRequested) shutdown(0);
+        timeoutMs = 0;
+    }
+}
+
+void waitForWindow() {
+    while (!state.windowReady) pollEvents(-1);
+}
+
+// Refresh rumble on the UI thread on change, and before the one-shot runs out.
+void rumbleTick() {
+    static uint32_t last = 0;
+    static auto lastPost = std::chrono::steady_clock::time_point{};
+    const uint32_t level = rumbleLevel.load(std::memory_order_acquire);
+    const auto now = std::chrono::steady_clock::now();
+    if (level != last || (level && now - lastPost > std::chrono::seconds(1))) {
+        last = level;
+        lastPost = now;
+        postUi(UiRumble);
+    }
+}
+
+[[noreturn]] void idleAfterError() {
+    // Keep the activity alive so the dialog stays readable; leaving the app ends it.
+    state.failed = true;
+    for (;;) pollEvents(-1);
+}
+
+[[noreturn]] void runSmoke(bool shaders) {
+    auto &renderer = *state.renderer;
+    renderer.render({smokeQuad()});
+    renderer.copyToDisplay();
+    const uint32_t pixel = renderer.readPixel(renderer.renderWidth() / 2, renderer.renderHeight() / 2);
+    const bool red = (pixel & 0xff) >= 200 && ((pixel >> 8) & 0xff) <= 40 && ((pixel >> 16) & 0xff) <= 40;
+    std::printf("[VulkanSmoke] centerPixel=%08x\n", pixel);
+    std::puts(red ? "[VulkanSmoke] PASS: Vulkan pipeline rendered and read back a red quad."
+                  : "[VulkanSmoke] FAIL: expected a red center pixel.");
+    bool ok = red;
+    if (shaders) {
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            const uint32_t programs = EnginePreviewVulkan::validateShaders();
+            std::printf("[VulkanSmoke] shaders PASS: %u programs in %.1f s\n", programs,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        } catch (const std::exception &error) {
+            std::printf("[VulkanSmoke] shaders FAIL: %s\n", error.what());
+            ok = false;
+        }
+    }
+    // Leave the quad on screen briefly so a person watching sees the result.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < until) pollEvents(100);
+    ANativeActivity_finish(state.app->activity);
+    shutdown(ok ? 0 : 1);
+}
+} // namespace
+
+// Runs on the activity's UI thread (manifest meta-data android.app.func_name).
+extern "C" __attribute__((visibility("default"))) void DarkActivity_onCreate(ANativeActivity *activity, void *savedState,
+                                                                             size_t savedStateSize) {
+    // Everything android_main reads is ready before the glue starts it.
+    ui.activity = activity;
+    if (ui.pipe[0] < 0 && pipe(ui.pipe) == 0) {
+        fcntl(ui.pipe[0], F_SETFL, fcntl(ui.pipe[0], F_GETFL) | O_NONBLOCK);
+        ALooper_addFd(ALooper_forThread(), ui.pipe[0], ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, uiCallback, nullptr);
+    }
+    JNIEnv *env = activity->env;
+    {
+        std::lock_guard lock(ui.mutex);
+        ui.smoke = intentExtra(env, activity->clazz, "smoke");
+        ui.game = intentExtra(env, activity->clazz, "game");
+        ui.env = intentExtra(env, activity->clazz, "env");
+        for (const int32_t id : attachedGamepads(env)) ui.vendors[id] = vendorId(env, id);
+    }
+    ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+    applyImmersive(env, activity->clazz);
+    ANativeActivity_onCreate(activity, savedState, savedStateSize); // native_app_glue: starts android_main
+}
+
+void android_main(android_app *app) {
+    redirectStdioToLogcat();
+    std::puts("[Build] DarkRecomp native Android arm64 / Vulkan");
+    state.app = app;
+    app->onAppCmd = onCommand;
+    app->onInputEvent = onInput;
+    // An opaque, stable handle: input only compares it and tracks focus.
+    inputWindow = app;
+    nativeInput().attachWindow(inputWindow);
+    std::string smoke, envExtra;
+    {
+        std::lock_guard lock(ui.mutex);
+        smoke = ui.smoke;
+        envExtra = ui.env;
+        // Startup controllers: report one as connected before any input.
+        for (const auto &[id, vendor] : ui.vendors) {
+            pad.connected = true;
+            pad.lastDevice = id;
+            pad.playStation = pad.playStation || vendor == 0x054c;
+        }
+    }
+    publishGamepad();
+    DarkAndroidSetRumbleCallback(onRumble);
+    try {
+        applyEnvironmentExtra(envExtra);
+        // App policy defaults, as on macOS; explicit environment values win.
+        for (const char *policy : {"DARK_VULKAN_ALPHA_ALWAYS", "DARK_MAC_BATCH_GUEST_READS",
+                                   "DARK_MAC_GUEST_READ_SPAN_CACHE", "DARK_MAC_EXTRA_METADATA_LEASES",
+                                   "DARK_MAC_STORED_DRAW_INTO", "DARK_MAC_FRAME_PRODUCER_QOS",
+                                   "DARK_MAC_CACHED_FULL_READ_WRAPPER"})
+            setenv(policy, "1", 0);
+        const fs::path internal = app->activity->internalDataPath;
+        const fs::path bundle = extractBundledAssets(app->activity->assetManager, internal);
+        // GetModuleFileNameW: the runtime takes bundled assets from this file's directory.
+        DarkAndroidSetModulePath((bundle / "libdarkrecomp.so").c_str());
+        DarkAndroidSetDataDirectory(internal.c_str());
+
+        const bool smokeMode = !smoke.empty() && smoke != "0";
+        std::optional<UserDataPaths> paths;
+        fs::path game;
+        GraphicsSettings graphics;
+        if (!smokeMode) {
+            std::string report;
+            const auto found = findGame(app->activity, report);
+            if (!found) {
+                const std::string external = app->activity->externalDataPath ? app->activity->externalDataPath : "";
+                reportError("No game found. Copy the extracted game folder (default.xex, Content, System) to " +
+                            external + "/game\n\nChecked:" + report);
+                idleAfterError();
+            }
+            game = *found;
+            paths = resolveUserDataPaths(game, internal);
+            prepareUserDataDirectory(*paths);
+            Storage::SetSaveRootOverride(paths->saves);
+            std::printf("[Paths] data=%s\n", paths->root.c_str());
+            graphics = loadGraphicsSettings(paths->settings);
+        }
+
+        waitForWindow();
+        // Landscape only: a portrait size here is the window before rotation settles.
+        const uint32_t windowWidth = uint32_t(ANativeWindow_getWidth(app->window));
+        const uint32_t windowHeight = uint32_t(ANativeWindow_getHeight(app->window));
+        const NativeDisplaySize output{std::max(windowWidth, windowHeight), std::min(windowWidth, windowHeight)};
+        const auto renderSize = renderSizeForDisplay(output, smokeMode ? 720 : graphics.renderHeight);
+        if (!renderSize.width) throw std::runtime_error("The window has no usable size.");
+        const uint32_t resolutionScale = nativeResolutionScale(renderSize);
+        state.renderer = std::make_unique<EnginePreviewVulkan>(
+            app->window, renderSize.width, renderSize.height, resolutionScale, std::function<void()>{},
+            smokeMode ? MetalDisplayPrecision::Compatibility8 : MetalDisplayPrecision::Original10);
+        auto &renderer = *state.renderer;
+        std::printf("[Display] window=%ux%u render=%ux%u scale=%u\n", windowWidth, windowHeight, renderSize.width,
+                    renderSize.height, resolutionScale);
+        if (smokeMode) runSmoke(smoke == "shaders");
+
+        initializeGameLanguageSetting(loadGameLanguage(paths->settings));
+        setFieldOfViewSetting(loadFieldOfView(paths->settings));
+        setDrawDistanceSetting(loadDrawDistance(paths->settings));
+        setMovementStyle(loadMovementStyle(paths->settings));
+        graphics.renderHeight = renderSize.height;
+        setGraphicsSettings(graphics);
+        initializeVideoSettingsMenu();
+        initializeMenuPointer();
+        initializeDeveloperTools();
+        nativeInput().setKeyboardBindings(loadKeyboardBindings(paths->settings));
+        nativeInput().setMouseSensitivity(loadMouseSensitivity(paths->settings));
+        if (!setNativeVideoMode(renderSize.width / resolutionScale, renderSize.height / resolutionScale))
+            throw std::runtime_error("Guest render dimensions must fit within 4096x4096.");
+        std::printf("[Display] guest=%ux%u fpsLimit=%u vsync=%u\n", renderSize.width / resolutionScale,
+                    renderSize.height / resolutionScale, graphics.frameRateLimit, unsigned(graphics.verticalSync));
+        const char *mute = std::getenv("DARK_MUTE");
+        if (!AudioRenderDriver::instance().setMuted(mute && std::strcmp(mute, "1") == 0))
+            std::puts("[Audio] mute setting not applied");
+        enableEnginePreview();
+        setPreviewTextureBudget(renderer.textureBudget());
+        setPreviewFrameBackpressure(true, true);
+        initializeSceneWorkers(0);
+
+        // Loading the image takes seconds; keep the looper serviced meanwhile so
+        // lifecycle callbacks (which wait on this thread) never stall the UI.
+        auto *addressSpace = new Memory; // Guest workers retain it for the process lifetime.
+        memory = addressSpace;
+        state.loadState = 1;
+        const auto loadStart = std::chrono::steady_clock::now();
+        struct LoadJob {
+            Memory *addressSpace;
+            fs::path game, root;
+        };
+        // A large stack like the guest's: Bionic threads default to 1 MiB.
+        HANDLE loader = CreateThread(
+            nullptr, 16 * 1024 * 1024,
+            +[](void *raw) -> DWORD {
+                const auto job = std::unique_ptr<LoadJob>(static_cast<LoadJob *>(raw));
+                try {
+                    job->addressSpace->load(job->game, job->root);
+                    state.loadState = 2;
+                } catch (const std::exception &error) {
+                    state.loadError = error.what();
+                    state.loadState = 3;
+                }
+                return 0;
+            },
+            new LoadJob{addressSpace, game, paths->root}, 0, nullptr);
+        if (!loader) throw std::runtime_error("Cannot create the loader thread.");
+        CloseHandle(loader);
+        while (state.loadState == 1) pollEvents(50);
+        if (state.loadState == 3) {
+            reportError("The game could not be loaded: " + state.loadError);
+            idleAfterError();
+        }
+        std::printf("[Paths] loaded in %.1f s\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - loadStart).count());
+        // Kernel setup registers the calling thread, as the macOS main thread does.
+        auto *context = new PPCContext{};
+        addressSpace->initThread(*context);
+        initializeKernel();
+        struct GuestStart {
+            Memory *addressSpace;
+            PPCContext *context;
+        };
+        auto *start = new GuestStart{addressSpace, context};
+        // Bionic's default thread stack is 1 MiB; the translated engine needs
+        // the same 64 MiB native stack as its Windows host.
+        HANDLE guest = CreateThread(
+            nullptr, 64 * 1024 * 1024,
+            +[](void *raw) -> DWORD {
+                const auto entry = std::unique_ptr<GuestStart>(static_cast<GuestStart *>(raw));
+                currentContext = entry->context;
+                const int status = runGuest(*entry->context, entry->addressSpace->base());
+                std::fprintf(stderr, "[STOP] Guest execution ended: %d\n", status);
+                std::fflush(nullptr);
+                std::_Exit(status ? status : 4);
+            },
+            start, 0, nullptr);
+        if (!guest) {
+            delete start;
+            throw std::runtime_error("Cannot create the native engine thread.");
+        }
+        CloseHandle(guest);
+        state.guestStarted = true;
+
+        std::vector<SimpleMesh> meshes;
+        const auto epoch = std::chrono::steady_clock::now();
+        auto nextFrame = epoch, nextReport = epoch + std::chrono::seconds(5);
+        uint64_t frames = 0;
+        for (;;) {
+            const bool presenting = state.resumed && state.windowReady;
+            // While paused the guest blocks on frame backpressure; nothing to do
+            // here but wait for the activity to come back.
+            pollEvents(presenting ? 0 : 250);
+            rumbleTick();
+            if (!presenting) continue;
+            if (takeExitGameRequest()) {
+                ANativeActivity_finish(app->activity);
+                shutdown(0);
+            }
+            setMenuPointerDisplay(renderer.renderWidth(), renderer.renderHeight(),
+                                  uint32_t(ANativeWindow_getWidth(app->window)),
+                                  uint32_t(ANativeWindow_getHeight(app->window)));
+            PreviewFramePart part;
+            if (takePreviewFrame(meshes, 2, &part)) {
+                renderer.render(meshes, part);
+                if (part.last) {
+                    renderer.copyToDisplay();
+                    ++frames;
+                }
+            }
+            if (takeDisplaySettingsSaveRequest())
+                reportDisplaySettingsSave(saveDisplaySettings(paths->settings, fieldOfViewSetting(), graphicsSettings(),
+                                                              gameLanguageSetting()));
+            if (takeMouseSensitivitySaveRequest())
+                reportMouseSensitivitySave(saveMouseSensitivity(paths->settings, nativeInput().mouseSensitivity()));
+            if (takeMovementStyleSaveRequest())
+                reportMovementStyleSave(saveMovementStyle(paths->settings, movementStyle()));
+            KeyboardMenuSaveRequest keyboard;
+            if (takeKeyboardMenuSaveRequest(keyboard)) {
+                const bool success = saveKeyboardBindings(paths->settings, keyboard.bindings);
+                if (success) nativeInput().setKeyboardBindings(keyboard.bindings);
+                reportKeyboardMenuSave(keyboard.id, success);
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= nextReport) {
+                std::printf("[Host] completedFrames=%llu world=%u\n", static_cast<unsigned long long>(frames),
+                            unsigned(renderer.worldPresented()));
+                renderer.printPerformance();
+                printPreviewCounters();
+                std::fflush(nullptr);
+                nextReport = now + std::chrono::seconds(5);
+            }
+            const auto fps = graphicsSettings().frameRateLimit;
+            if (fps && !renderer.frameInProgress()) {
+                nextFrame += std::chrono::nanoseconds(1000000000 / fps);
+                if (nextFrame < now) nextFrame = now;
+                std::this_thread::sleep_until(nextFrame);
+            }
+        }
+    } catch (const std::exception &error) {
+        setPreviewFrameBackpressure(false);
+        reportError(error.what());
+        idleAfterError();
+    }
+}
