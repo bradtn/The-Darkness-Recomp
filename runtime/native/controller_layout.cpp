@@ -206,7 +206,7 @@ std::string padButtonLabel(PadButton physical, PadLabels labels) {
     static constexpr const char* xbox[] = {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "BACK", "START"};
     static constexpr const char* nintendo[] = {"B", "A", "Y", "X", "L", "R", "ZL", "ZR", "LS", "RS", "MINUS", "PLUS"};
     static constexpr const char* sony[] = {"CROSS", "CIRCLE", "SQUARE", "TRI", "L1", "R1", "L2", "R2", "L3", "R3",
-                                          "CREATE", "OPTIONS"};
+                                          "CREATE", "OPTION"};
     const auto i = size_t(physical) % kPadButtonCount;
     return labels == PadLabels::Nintendo ? nintendo[i] : labels == PadLabels::PlayStation ? sony[i] : xbox[i];
 }
@@ -303,9 +303,9 @@ std::string controllerMenuLabel(std::string_view action) {
     const auto labels = resolve(layout.labels, state.identity);
     if (const auto bind = bindIndex(action)) {
         std::string text;
-        if (state.capture == *bind) text = state.awaitRelease ? "RELEASE" : "PRESS";
+        if (state.capture == *bind) text = state.awaitRelease ? "..." : "PRESS";
         else text = padButtonLabel(PadButton(layout.source[*bind]), labels);
-        return "sc, [" + centered(std::string(nativeMenuText(upper(text))), 8) + "]";
+        return "sc, [" + centered(std::string(nativeMenuText(upper(text))), 6) + "]";
     }
     if (action == "darkrecomp.pad.labels") {
         std::string name = layout.labels == PadLabels::Auto

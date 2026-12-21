@@ -203,7 +203,7 @@ def localized_text(text, region, translations):
     elif value.startswith("[") and value.endswith("]"):
         original = value[1:-1].strip()
         translated = lookup(original) if original == "UNBOUND" else original
-        value = "[" + translated.center(8) + "]"
+        value = "[" + translated.center(len(value) - 2) + "]"
     elif value.startswith("PAGE "):
         value = lookup("PAGE") + value[4:]
     else:
@@ -415,12 +415,13 @@ def add_pc_menu_actions(r, translations=None):
                always_paint=True)]
     for index, (name, default) in enumerate(PAD_ACTIONS):
         column, row = divmod(index, 6)
-        x, y = (1, 11)[column], 7 + row
-        children.append(window("CubeText", "sc, " + name, f"{x},{y},5,1"))
-        children.append(window("CubeButton", "sc, [" + default.center(8) + "]", f"{x + 5},{y},4,1",
+        x, y = (0, 10)[column], 7 + row
+        # Six-glyph values ("CIRCLE", "OPTION") leave twelve glyphs for names.
+        children.append(window("CubeText", "sc, " + name, f"{x},{y},6,1"))
+        children.append(window("CubeButton", "sc, [" + default.center(6) + "]", f"{x + 6},{y},4,1",
                                f"darkrecomp.pad.bind.{index}", always_paint=True))
     children.extend([
-        window("CubeText", "sc, " + "CONFIRM A ROW, THEN PRESS YOUR BUTTON.".center(40), "0,14,20,1",
+        window("CubeText", "sc, " + "CONFIRM A ROW, THEN PRESS YOUR BUTTON.", "0,14,20,1",
                identifier="DARKRECOMP_PAD_STATUS", always_paint=True),
         window("CubeButton", "sc, DEFAULTS", "1,16,7,1", "darkrecomp.pad.defaults"),
         window("CubeButton", "sc, SAVE", "8,16,5,1", "darkrecomp.pad.save", always_paint=True),
