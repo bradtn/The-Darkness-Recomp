@@ -32,6 +32,7 @@
 #include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1931,6 +1932,50 @@ void previewEndFrame(PreviewCaptureBoundary* boundary) {
     }
     publishPreviewPart(lock,true,boundary);
 }
+#if defined(__ANDROID__)
+// Returns false when the helper is off or still busy with the previous frame;
+// the caller then retires the frame inline as before.
+bool retireOffRenderThread(std::vector<SimpleMesh>& retiring) {
+    static const bool enabled=[] {
+        const char* value=std::getenv("DARK_ANDROID_RETIRE_THREAD");
+        return !value || std::strcmp(value,"0")!=0;
+    }();
+    if(!enabled || retiring.empty()) return false;
+    struct Retirer {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::vector<SimpleMesh> pending;
+        bool busy=false;
+        Retirer() {
+            std::thread([this] {
+                std::vector<SimpleMesh> work;
+                for(;;) {
+                    {
+                        std::unique_lock lock(mutex);
+                        wake.wait(lock,[this]{return !pending.empty();});
+                        work.swap(pending);
+                    }
+                    work.clear();
+                    {std::lock_guard recycleLock(queueMutex);
+                        if(work.capacity()>recycledFrame.capacity())work.swap(recycledFrame);
+                    }
+                    std::lock_guard lock(mutex);
+                    busy=false;
+                }
+            }).detach();
+        }
+    };
+    static auto* retirer=new Retirer; // Process lifetime: the thread never exits.
+    {
+        std::lock_guard lock(retirer->mutex);
+        if(retirer->busy) return false;
+        retirer->busy=true;
+        retirer->pending.swap(retiring);
+    }
+    retirer->wake.notify_one();
+    return true;
+}
+#endif
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,PreviewFramePart* part) {
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "takePreviewFrame");
     std::unique_lock lock(queueMutex,std::defer_lock);
@@ -1951,6 +1996,12 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,P
     // Retiring thousands of draw snapshots must not hold the producer's
     // queue lock. Their immutable shared resources outlive either frame.
     frame.swap(completed);
+#if defined(__ANDROID__)
+    // ANDROID: the render thread is the Thor's critical path at 60 fps, and
+    // retiring last frame's thousands of draws cost ~15% of it. A helper
+    // thread retires them instead; the pools they return to are thread-safe.
+    if(retireOffRenderThread(completed)) return true;
+#endif
     completed.clear();
     // Never destroy retained resources under queueMutex. Publish only the
     // cleared allocation, retaining at most one spare command buffer.
