@@ -89,6 +89,8 @@ cat > "$stage/AndroidManifest.xml" <<EOF
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <application android:label="$label" android:hasCode="false" android:extractNativeLibs="false"
         android:isGame="true" android:appCategory="game" android:allowBackup="false">
+        <!-- Lets the platform CPU profiler (simpleperf) attach to a release build; no debugger access. -->
+        <profileable android:shell="true" />
         <activity android:name="android.app.NativeActivity" android:exported="true"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:screenOrientation="sensorLandscape" android:launchMode="singleTask"

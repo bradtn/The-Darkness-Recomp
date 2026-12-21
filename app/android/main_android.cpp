@@ -977,6 +977,9 @@ void android_main(android_app *app) {
                                    "DARK_MAC_STORED_DRAW_INTO", "DARK_MAC_FRAME_PRODUCER_QOS",
                                    "DARK_MAC_CACHED_FULL_READ_WRAPPER"})
             setenv(policy, "1", 0);
+        // Handhelds: park the title's frame-wait loop until work is published
+        // instead of spinning a core (issue #162). DARK_APP_POLL=yield or 0 overrides.
+        setenv("DARK_APP_POLL", "notify", 0);
         // internalDataPath is /data/user/0/<pkg>/files and /data/user/0 is a symlink to
         // /data/data; the runtime refuses user-data roots below a link, so use the real path.
         fs::path internal = app->activity->internalDataPath;
