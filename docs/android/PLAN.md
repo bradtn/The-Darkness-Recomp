@@ -29,6 +29,13 @@ Vulkan backend strips OpName/OpMemberName before module creation. Android also
 reports `VK_SUBOPTIMAL_KHR` every frame on a rotated panel with an identity
 pre-transform; the backend keeps the swapchain. `smoke=shaders` builds every
 world pipeline; `DARK_VULKAN_SPIRV_TEST=<dir>` builds each `vs-*.spv` there.
+
+Shader caches (`files/shader_cache` in app storage): HLSL->SPIR-V translations
+keyed by translator hash and source text, and the driver's VkPipelineCache in a
+file named by vendor, device and driver version. Boot warm-up translates all
+742 programs and compiles 644 representative pipelines: 6.8 s on the first
+launch per driver on the Fold (Adreno 840), 0.08 s once cached.
+`DARK_SKIP_SHADER_WARMUP=1` skips it.
 | 6. Bundled Turnip driver option for Adreno (as UnleashedRecomp-Android does) | later |
 
 ## Layout

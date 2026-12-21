@@ -679,6 +679,7 @@ struct EnginePreviewVulkan::Impl {
     bool keepSpirv = false;
     TranslationCache translationCache;
     uint64_t translationHits = 0, savedPipelineCompiles = 0;
+    size_t savedPipelineCacheBytes = 0;
     std::filesystem::path pipelineCachePath;
     std::vector<VkDescriptorPool> uniformPools;
     std::vector<VkShaderModule> modules;
@@ -1203,6 +1204,7 @@ struct EnginePreviewVulkan::Impl {
                      valid ? bytes.size() : size_t(0), pipelineCachePath.c_str());
         if (!valid)
             bytes.clear();
+        savedPipelineCacheBytes = bytes.size();
         return bytes;
     }
     void savePipelineCache() {
@@ -1211,6 +1213,11 @@ struct EnginePreviewVulkan::Impl {
         size_t size = 0;
         if (vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS || !size)
             return;
+        // Compiles that all hit the loaded cache leave it unchanged: skip the rewrite.
+        if (size == savedPipelineCacheBytes) {
+            savedPipelineCompiles = pipelineCompiles;
+            return;
+        }
         std::vector<char> bytes(size);
         if (vkGetPipelineCacheData(device, pipelineCache, &size, bytes.data()) != VK_SUCCESS)
             return;
@@ -1226,6 +1233,7 @@ struct EnginePreviewVulkan::Impl {
         if (!written || error)
             return;
         savedPipelineCompiles = pipelineCompiles;
+        savedPipelineCacheBytes = size;
         std::fprintf(stderr, "[VulkanCache] pipelines saved (%zu bytes, %llu compiled)\n", size,
                      (unsigned long long)pipelineCompiles);
     }
