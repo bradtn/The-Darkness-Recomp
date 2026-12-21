@@ -1,6 +1,6 @@
 #include "renderer/engine/simple_mesh.h"
-#if defined(__APPLE__)
-#include "platform/macos/thread_diagnostics.h"
+#if DARK_HOST_POSIX
+#include "thread_diagnostics.h"
 #endif
 #include "renderer/engine/video_provenance.h"
 #include "renderer/engine/guest_read_macos.h"
@@ -16,7 +16,7 @@
 #include "renderer/engine/engine_vertex_program.h"
 #include "renderer/engine/world_mesh.h"
 #include "renderer/engine/world_draw_capture.h"
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
 #include "runtime/native/observer_cpu_diagnostic.h"
 #endif
 #include "renderer/engine/frame_resource_set.h"
@@ -294,7 +294,7 @@ size_t textureBytes = 0;
 size_t pendingVideoBytes = 0;
 // Keep the faulting instructions inside a call covered by the SEH scope.
 // Clang may lower an intrinsic memcpy in __try to unprotected inline loads.
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 __declspec(noinline) void copyEngineBytes(void* output,const void* input,size_t size) {
     std::memcpy(output,input,size);
 }
@@ -432,7 +432,7 @@ PreviewCaptureScope::PreviewCaptureScope(bool enabled, FrameIntegrityReason unre
     if(!enabled||!active)return;
     const bool witness=RenderFrameWitness::enabled();
     if(!witness) {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
 #endif
         if(!integrityCollectionEpoch())return;
@@ -442,7 +442,7 @@ PreviewCaptureScope::PreviewCaptureScope(bool enabled, FrameIntegrityReason unre
     std::lock_guard lock(queueMutex);
     // Recheck even when collection was disabled after a concurrent cut.
     if(captureClose.closed){captureAllowed_=false;return;}
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if(witness)DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
 #endif
     if(!integrityCollectionEpoch())return;
@@ -593,7 +593,7 @@ bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size
     // small draw-state read while still rejecting inaccessible/decommitted
     // ranges, including a decommit that races the copy. Callers publish only
     // complete snapshots and keep their existing source-stability checks.
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     const bool success=readGuestMac(base,address,output,size);
     if(!success)renderMemoryFaults.fetch_add(1,std::memory_order_relaxed);
     return success;
@@ -611,7 +611,7 @@ bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size
 }
 bool equalRenderMemory(uint8_t* base,uint64_t address,const void* expected,size_t size) {
     if(!base || !expected || !address || address>=0x100000000ull || size>0x100000000ull-address)return false;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     return equalGuestMac(base,address,expected,size);
 #else
     __try {
@@ -820,7 +820,7 @@ static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t
     }
     return true;
     }))return "block image decode failed";
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if(retainOriginal)try {
         OriginalBCTextureBuilder original;
         original.texture.format=codec==0?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
@@ -847,7 +847,7 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
     ColorImage image;image.width=baseWidth;image.height=baseHeight;image.authoredMips=true;
     image.firstMip=firstMip;image.mips.resize(lastMip);
     std::optional<OriginalBCTextureBuilder> original;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if((format==18||format==20)&&originalBCIdentitySelectors(swizzle))try {
         original.emplace();original->texture.format=format==18?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
         original->texture.width=baseWidth;original->texture.height=baseHeight;
@@ -1394,7 +1394,7 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCap
     PreviewCaptureScope ownSource(source == nullptr,FrameIntegrityReason::capture,{currentContext,base,0,RenderFrameWitness::Kind::draw});
     auto& capture = source ? *source : ownSource;
     if(!capture.captureAllowed())return;
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
     ObserverCpu::Scope observerCpuScope;
 #endif
     EngineCpuScope profile(EnginePhase::snapshot);

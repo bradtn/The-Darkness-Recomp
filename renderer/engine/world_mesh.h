@@ -1,7 +1,7 @@
 #pragma once
 #include "stored_geometry.h"
 #include "simple_mesh.h"
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include "world_control_block_allocator.h"
 #include "world_texture_capture_trace.h"
 #include <optional>
@@ -47,7 +47,7 @@ struct WorldSampler {
     float bias=0;
 };
 WorldSampler decodeWorldSampler(const std::array<uint32_t,6>& state) noexcept;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 // The GPU needs immutable geometry and prepared constants, not a second copy
 // of the 4 KiB engine constant bank used to validate those constants.
 struct WorldGeometry {
@@ -111,7 +111,7 @@ struct WorldDraw : WorldSurfaceTargets {
     std::array<EngineVector,64> fragmentConstants{};
     std::array<uint16_t,16> textureIds{};
     uint16_t textureMask=0xFFFF; // Conservative original-source usage; manual draws retain all slots.
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Captured bound objects whose sampler descriptor was unsupported. The
     // backend intersects this with reflected live slots before certifying an
     // equivalent default. Synthetic/default samplers intentionally leave zero.
@@ -236,7 +236,7 @@ struct ImmediateCaptureReason {
 bool snapshotImmediateWorldGeometry(uint8_t* base,uint32_t descriptor,uint32_t indices,uint32_t indexCount,
                                     std::shared_ptr<const StoredGeometry> stored,StoredDraw&,
                                     ImmediateCaptureReason* reason=nullptr) noexcept;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 // Cumulative retention attempts across producer threads. Collisions are
 // occupied, unequal small-snapshot buckets; oversized snapshots count as
 // misses without entering the fixed 512 * 16 KiB per-thread cache.
@@ -277,7 +277,7 @@ bool snapshotWorldDraw(uint8_t* base, const StoredDraw&, WorldDraw&) noexcept;
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,const StoredDraw&) noexcept;
 // Consume only the geometry references, and only after successful capture.
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,StoredDraw&&) noexcept;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 // ON-only TLS counts cover last-owner recycling on the CALLING thread,
 // including rejected captures. They count cleared rows, not guest reads,
 // process totals or host memory bandwidth. OFF does not initialize this TLS.
@@ -299,7 +299,7 @@ bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t co
                         float depth,uint32_t stencil,WorldClear&) noexcept;
 void printWorldCounters();
 void recordWorldSubmission(WorldMaterial material);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 }
 #else
 void recordWorldSubmissions(WorldMaterial material,uint64_t count);

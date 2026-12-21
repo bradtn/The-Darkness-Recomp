@@ -135,7 +135,7 @@ PathResult resolve(uint32_t attributes) {
     }
     while (prefix < name.size() && name[prefix] == '\\') ++prefix;
     std::string relative = name.substr(prefix);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     std::replace(relative.begin(), relative.end(), '\\', '/');
 #endif
     if (relative.find(':') != std::string::npos) { result.status = nameInvalid; return result; }
@@ -166,7 +166,7 @@ PathResult resolve(uint32_t attributes) {
     if (!result.status && !result.writable) {
         const auto relativePath = result.path.lexically_relative(memory->gameDirectory()).make_preferred();
         if (_wcsicmp(relativePath.wstring().c_str(),
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             L"Content/Gui/CubeWnd.xcr"
 #else
             L"Content\\Gui\\CubeWnd.xcr"
@@ -174,7 +174,7 @@ PathResult resolve(uint32_t attributes) {
             ) == 0)
             replacement = &memory->nativeMenuAssets().menu;
         else if (_wcsicmp(relativePath.wstring().c_str(),
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             L"Content/Xdf/GameContext_Create.XDF"
 #else
             L"Content\\Xdf\\GameContext_Create.XDF"
@@ -562,7 +562,7 @@ PPC_FUNC(__imp__NtQueryDirectoryFile) {
     if (int32_t(status) >= 0) {
         uint32_t nameBytes = *reinterpret_cast<const uint32_t*>(record + 60);
         if (nameBytes > sizeof(native) - 64 || (nameBytes & 1)) PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "invalid native directory record");
-        #if defined(__APPLE__)
+        #if DARK_HOST_POSIX
         const auto* name16 = reinterpret_cast<const uint16_t*>(record + 64);
         std::wstring nativeName;
         for (uint32_t i = 0; i < nameBytes / 2; ++i) nativeName.push_back(wchar_t(name16[i]));

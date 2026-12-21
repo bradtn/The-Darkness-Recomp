@@ -13,7 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <intrin.h>
 #else
 #include <xmmintrin.h>

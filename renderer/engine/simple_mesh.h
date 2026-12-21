@@ -1,5 +1,5 @@
 #pragma once
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include "original_bc_texture.h"
 #include "runtime/native/frame_lifecycle.h"
 #include "runtime/native/frame_integrity.h"
@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <vector>
 
 namespace DarkRecomp {
@@ -127,7 +127,7 @@ struct AlphaImage {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> pixels;
 };
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 struct ColorImage {
     uint32_t width = 0, height = 0;
     uint32_t faces = 1;
@@ -170,7 +170,7 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     // Original resource-relative index of the first uploaded level. Missing
     // leading levels stay empty; dimensions and mip indices are never rebased.
     unsigned firstMip = 0;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Optional exact source blocks, independently budgeted. Copying this
     // image drops the proof; moving/sharing unchanged ownership retains it.
     // In-place pixel transforms must reset it before editing. Existing RGBA
@@ -202,7 +202,7 @@ struct VideoFrame {
     double timestampSeconds = 0;
 };
 struct SimpleMesh {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     Native::RenderFrameWitness::Command renderWitness;
     std::shared_ptr<const Native::DisplayGamma> displayGamma;
     std::shared_ptr<Native::WorldQuery> worldQuery;
@@ -236,7 +236,7 @@ struct SimpleMesh {
     std::shared_ptr<const AlphaImage> texture;
     std::shared_ptr<const VideoFrame> video;
     std::shared_ptr<const ColorImage> colorTexture;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     uint32_t textureId = 0;
     bool opaque = false;
     Native::PromptRenderContext promptContext = Native::PromptRenderContext::Menu;
@@ -246,7 +246,7 @@ struct SimpleMesh {
 
 namespace Native {
 bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size);
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 struct RenderMemoryRead {
     uint64_t address;
     void* output;
@@ -281,7 +281,7 @@ void previewPrepareTexture(uint32_t textureId);
 // from borrowing another generation or a different texture subobject.
 std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t resource);
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image);
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 void previewTouchTextureGeneration(uint32_t id);
 #endif
 // Optional render-thread preloading of completed immutable upload snapshots.
@@ -330,7 +330,7 @@ void printPromptOriginCounters();
 uint64_t promptOriginAttempts();
 uint64_t promptOriginClassified();
 void previewObserveTriangles(uint8_t* base, uint32_t indices, uint32_t triangles);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 void previewObserveWorld(uint8_t* base,const StoredDraw&,PreviewCaptureScope* = nullptr);
 void previewObserveWorld(uint8_t* base,StoredDraw&&,PreviewCaptureScope* = nullptr);
 void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t indexCount,PreviewCaptureScope* = nullptr);
@@ -343,7 +343,7 @@ void previewObserveClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t c
 // Output of original 8225F320 at the triangle draw call site in 8225DE78.
 // Counts are indices, not packet words or triangles.
 void previewObserveDecodedTriangles(uint8_t* base, uint32_t indices, uint32_t capacity, uint32_t produced);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 enum class PreviewCaptureBoundaryKind : uint32_t { none=0, originalSdk=1, outerPageFlip=2 };
 struct PreviewCaptureCloseSnapshot {
     bool requested=false, supported=false, closed=false, finalBodyPublished=false;
@@ -397,7 +397,7 @@ void setPreviewFrameBackpressure(bool enabled,bool streamLargeFrames=false);
 bool previewWorldActive();
 void previewObserveResolve(uint8_t*,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 void previewObservePresent(uint8_t*,uint32_t frontbuffer,uint32_t device=0);
 // Observe the original completed display table at its PM4 emission boundary.
 void previewObserveDisplayGamma(uint8_t*,uint32_t ramp,bool piecewise,uint32_t device=0);
@@ -427,7 +427,7 @@ bool previewReadFlare(unsigned id,uint64_t& samples);
 // adding another display-period delay. Zero retains nonblocking behavior.
 struct PreviewFramePart {
     bool first=true,last=true;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     FrameLifecycle lifecycle;
     FrameIntegrityPart integrity;
     RenderFrameWitness::Part renderWitness;

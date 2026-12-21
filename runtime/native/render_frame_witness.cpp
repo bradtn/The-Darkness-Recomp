@@ -9,14 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <pthread.h>
 #else
 #include <windows.h>
 #endif
 
 namespace DarkRecomp::Native::RenderFrameWitness {
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
 namespace Detail { bool systemFenvPolicy=false; }
 #endif
 namespace {
@@ -217,7 +217,7 @@ Owner identity(const PPCContext* context,const uint8_t* base,uint32_t device) no
     if(!context||currentContext!=context||!base)return {};
     if(!local.tidChecked) {
         ApiState preserve;local.tidChecked=true;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         if(pthread_threadid_np(nullptr,&local.tid))local.tid=0;
 #else
         local.tid=GetCurrentThreadId();
@@ -251,7 +251,7 @@ bool configure(bool requested) noexcept {
     if(configurationAttempted)return requested==enabled();configurationAttempted=true;
     if(!requested)return true;
     ApiState preserve(false); // Startup environment access is itself protected.
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
     const char* policy=std::getenv("DARK_MAC_OBSERVER_SYSTEM_FENV");
     Detail::systemFenvPolicy=policy&&std::strcmp(policy,"1")==0;
 #endif
@@ -259,7 +259,7 @@ bool configure(bool requested) noexcept {
 }
 bool enabled() noexcept {return store!=nullptr;}
 bool systemFenvEnabled() noexcept {
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
     return store&&Detail::systemFenvPolicy;
 #else
     return false;

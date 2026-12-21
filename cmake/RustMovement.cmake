@@ -6,6 +6,8 @@ set(DARK_MOVEMENT_CAMERA_SOURCE "${CMAKE_SOURCE_DIR}/runtime/movement/src/camera
 set(DARK_MOVEMENT_ROOT "${CMAKE_BINARY_DIR}/rust-movement")
 if(APPLE)
     set(DARK_MOVEMENT_TARGET aarch64-apple-darwin)
+elseif(ANDROID)
+    set(DARK_MOVEMENT_TARGET aarch64-linux-android)
 else()
     set(DARK_MOVEMENT_TARGET x86_64-pc-windows-msvc)
 endif()

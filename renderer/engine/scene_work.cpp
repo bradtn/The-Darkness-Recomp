@@ -5,10 +5,10 @@
 #include <bit>
 #include <cstdio>
 #include <new>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define SIMDE_ENABLE_NATIVE_ALIASES
 #include <x86/sse.h>
-#include "platform/macos/floating_point.h"
+#include "floating_point.h"
 #undef _mm_getcsr
 #undef _mm_setcsr
 #define _mm_getcsr DarkMacGetMxcsr

@@ -7,6 +7,8 @@
 #include <string_view>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#elif DARK_HOST_POSIX
+#include "sha256.h"
 #endif
 
 namespace DarkRecomp::Native {
@@ -125,14 +127,18 @@ inline bool decimal(std::string_view value, unsigned& out) noexcept {
     return out <= 511;
 }
 inline bool templateHash(std::string_view s) noexcept {
-#ifdef __APPLE__
+#if DARK_HOST_POSIX
     // Two explicit byte certificates, never generic input normalization:
     // generated raw helpers have120 CRLFs; C++ phase1 may expose their LF form.
     constexpr std::array<unsigned char, 32> raw{0xf3,0x3d,0xfd,0x45,0x4a,0x00,0x41,0xcc,0xd4,0x66,0x3b,0x71,0x4f,0x3b,0x4f,0x63,0x97,0xe4,0xd6,0x92,0xec,0x13,0xee,0x98,0x5f,0xb4,0x29,0x33,0x09,0x13,0xdd,0x47};
     constexpr std::array<unsigned char, 32> lf{0x2c,0x1e,0xd6,0xbf,0x4f,0xa5,0xc1,0x10,0x8c,0x0b,0xdd,0x49,0xe3,0xb7,0x21,0x04,0xf3,0x82,0xbb,0x8e,0x6c,0xa6,0x0a,0xa9,0x0d,0x0e,0x17,0xe3,0x76,0xe5,0x5c,0x02};
     if (s.size() != 27043 && s.size() != 26923) return false;
     std::array<unsigned char, 32> actual{};
+#ifdef __APPLE__
     if (!CC_SHA256(s.data(), CC_LONG(s.size()), actual.data())) return false;
+#else
+    DarkSha256(reinterpret_cast<const unsigned char*>(s.data()), s.size(), actual.data());
+#endif
     return actual == (s.size() == 27043 ? raw : lf);
 #else
     (void)s;

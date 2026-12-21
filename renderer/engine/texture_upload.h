@@ -155,7 +155,7 @@ public:
                 return fail("decoder returned incompatible upload image");
             if (haveCodec_ && codec_ != decoded.sourceCodec)
                 return fail("upload codec changed");
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             if(originalEligible_) {
                 const auto& original=decoded.originalBC.value;
                 // Only an observed original stream matching the COMPLETED
@@ -269,7 +269,7 @@ public:
                 result->mips[mip - 1] = source;
                 published += source.size();
             }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             finishOriginal(*result);
             dropOriginal();
 #endif
@@ -286,7 +286,7 @@ private:
     static constexpr unsigned maxLevels = 12; // 2048 through 1, inclusive.
     struct Level {
         std::array<std::vector<uint8_t>, 6> pixels;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         std::array<std::shared_ptr<const OriginalBCTexture>,6> original;
 #endif
         std::array<std::array<uint8_t, 48>, 6> headers{};
@@ -302,7 +302,7 @@ private:
         if (!error_) error_ = reason;
         for (auto& level : slots_)
             for (auto& pixels : level.pixels) std::vector<uint8_t>().swap(pixels);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         dropOriginal();
 #endif
         owned_ = 0;
@@ -313,7 +313,7 @@ private:
         seedBytes_ = 0;
         return false;
     }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     void dropOriginal() noexcept {
         originalEligible_=false;
         for(auto& level:slots_)for(auto& original:level.original)original.reset();
@@ -366,7 +366,7 @@ private:
             return fail("unsupported or inconsistent resource descriptor");
         if (seed_ && (seed_->width != w || seed_->height != h))
             return fail("prefix update seed dimensions mismatch");
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         if(!originalBCIdentitySelectors(fetch[3])||((fetch[1]&63u)!=18&&(fetch[1]&63u)!=20))dropOriginal();
 #endif
         base_ = base;
@@ -388,7 +388,7 @@ private:
     uint64_t owned_ = 0, seedBytes_ = 0;
     const char* error_ = nullptr;
     bool haveCodec_ = false, closed_ = false;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     bool originalEligible_=true;
 #endif
 };

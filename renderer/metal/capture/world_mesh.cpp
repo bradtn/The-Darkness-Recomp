@@ -14,10 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 #include <intrin.h>
 #endif
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define SIMDE_ENABLE_NATIVE_ALIASES
 #include <x86/ssse3.h>
 #else
@@ -37,7 +37,7 @@ std::atomic<uint64_t> immediateCanonicalRecoveredTex1371{}, immediateCanonicalRe
 std::atomic<unsigned> immediateCanonicalLog1371{}, immediateCanonicalLog1477{};
 std::atomic<uint64_t> immediateCacheHits{}, immediateCacheMisses{}, immediateCacheCollisions{}, immediateCacheOversize{};
 bool sparseWorldBankResetEnabled() noexcept {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     static const bool enabled=[] {
         const auto* value=std::getenv("DARK_MAC_SPARSE_WORLD_BANK_RESET");
         return value && std::strcmp(value,"1")==0;
@@ -48,7 +48,7 @@ bool sparseWorldBankResetEnabled() noexcept {
 #endif
 }
 bool worldControlBlockCacheEnabled() noexcept {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     static const bool enabled=[] {
         const auto* value=std::getenv("DARK_MAC_WORLD_CONTROL_BLOCK_CACHE");
         return value && std::strcmp(value,"1")==0;
@@ -59,7 +59,7 @@ bool worldControlBlockCacheEnabled() noexcept {
 #endif
 }
 bool missingTextureTraceEnabled() noexcept {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     static const bool enabled=[] {
         const auto* value=std::getenv("DARK_MAC_TRACE_MISSING_TEXTURE");
         return value && std::strcmp(value,"1")==0;
@@ -137,7 +137,7 @@ __attribute__((noinline)) uint32_t convertImmediateIndices(uint16_t* indices,uin
 }
 bool finite(const EngineVector& v) { return std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);}); }
 bool supportedMode(uint8_t m) { return m==0 || m==1 || m==4 || m==7 || m==8 || m==9 || m==10 || m==11 || m==13 || m==16 || m==17 || m==18 || m==20 || m==22 || m==23 || m==24; }
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 __attribute__((target("ssse3")))
 #endif
 bool copyFiniteVectorsSimd(const uint8_t* source,EngineVector* output,unsigned count) {
@@ -151,7 +151,7 @@ bool copyFiniteVectorsSimd(const uint8_t* source,EngineVector* output,unsigned c
     return true;
 }
 bool copyFiniteVectors(const uint8_t* source,EngineVector* output,unsigned count) {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     constexpr bool ssse3=true; // SIMDe maps byte shuffles to native ARM NEON.
 #else
     static const bool ssse3=[] {int cpu[4]{};__cpuid(cpu,1);return (cpu[2]&(1<<9))!=0;}();
@@ -1098,7 +1098,7 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
             if(writes)writes->markVertex(0,256); // The fallback assigns the complete bank, including holes.
             result.options=fallbackOptions;result.constants=fallbackConstants;
         }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         // Vertex preparation used owned data above. Keep this lease confined
         // to the bounded guest-state snapshot, before any queue publication.
         // Per-read protection/alias validation and stability rereads remain.

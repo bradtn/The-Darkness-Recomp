@@ -12,7 +12,7 @@
 #include <thread>
 #include <vector>
 #include "ppc_context.h"
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <intrin.h>
 #endif
 #include "native_menu_assets.h"

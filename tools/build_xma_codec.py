@@ -17,7 +17,9 @@ import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPS = ROOT / ('build_macos/deps' if sys.platform == 'darwin' else 'build_native/deps')
+ANDROID_NDK = __import__('os').environ.get('DARK_ANDROID_NDK')
+DEPS = ROOT / ('build_android/deps' if ANDROID_NDK else
+               'build_macos/deps' if sys.platform == 'darwin' else 'build_native/deps')
 COMMIT = '1c2c67c0b9f7f66ab32c19dcf7f227bcd290aa4c'  # FFmpeg n8.1.2
 ARCHIVE_HASH = '1291ae49c285f7bd55c7c059aa43f1a0fd784a1ae22d5c76297dcd11c531248a'
 SOURCE_HASH = '803547a38dea1294891c00402d6b3576a16053b0f00b395768c4983740c86553'
@@ -120,19 +122,32 @@ static const AVClass darkrecomp_xma_class = {
     build = DEPS / 'ffmpeg-darkxma-build'
     install = DEPS / 'ffmpeg-darkxma'
     build.mkdir(exist_ok=True)
-    if sys.platform == 'darwin':
-        if __import__('platform').machine() != 'arm64':
-            raise RuntimeError('The macOS build requires native Apple Silicon (arm64)')
-        configure = [str(source / 'configure'), '--prefix=' + str(install),
-                     '--target-os=darwin', '--arch=arm64', '--cc=clang',
-                     '--extra-cflags=-mmacosx-version-min=14.0',
-                     '--extra-ldflags=-mmacosx-version-min=14.0',
-                     '--disable-everything', '--disable-autodetect', '--disable-programs',
-                     '--disable-doc', '--disable-network', '--disable-debug',
-                     '--disable-avdevice', '--disable-avfilter', '--disable-avformat',
-                     '--disable-swscale', '--disable-swresample', '--disable-asm',
-                     '--enable-pthreads', '--enable-decoder=xma1,xma2',
-                     '--enable-avcodec', '--enable-avutil', '--enable-static', '--disable-shared']
+    if sys.platform == 'darwin' or ANDROID_NDK:
+        if ANDROID_NDK:
+            # Cross-compile for arm64 Android with the NDK's clang. API 29 matches the app.
+            toolchain = Path(ANDROID_NDK) / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+            if not (toolchain / 'clang').exists():
+                raise RuntimeError(f'NDK clang not found under {toolchain}')
+            configure = [str(source / 'configure'), '--prefix=' + str(install),
+                         '--target-os=android', '--arch=aarch64', '--enable-cross-compile',
+                         '--cc=' + str(toolchain / 'clang'), '--cxx=' + str(toolchain / 'clang++'),
+                         '--ar=' + str(toolchain / 'llvm-ar'), '--nm=' + str(toolchain / 'llvm-nm'),
+                         '--ranlib=' + str(toolchain / 'llvm-ranlib'), '--strip=' + str(toolchain / 'llvm-strip'),
+                         '--extra-cflags=--target=aarch64-linux-android29',
+                         '--extra-ldflags=--target=aarch64-linux-android29']
+        else:
+            if __import__('platform').machine() != 'arm64':
+                raise RuntimeError('The macOS build requires native Apple Silicon (arm64)')
+            configure = [str(source / 'configure'), '--prefix=' + str(install),
+                         '--target-os=darwin', '--arch=arm64', '--cc=clang',
+                         '--extra-cflags=-mmacosx-version-min=14.0',
+                         '--extra-ldflags=-mmacosx-version-min=14.0']
+        configure += ['--disable-everything', '--disable-autodetect', '--disable-programs',
+                      '--disable-doc', '--disable-network', '--disable-debug',
+                      '--disable-avdevice', '--disable-avfilter', '--disable-avformat',
+                      '--disable-swscale', '--disable-swresample', '--disable-asm',
+                      '--enable-pthreads', '--enable-decoder=xma1,xma2',
+                      '--enable-avcodec', '--enable-avutil', '--enable-static', '--disable-shared']
         config_stamp = build / 'darkrecomp-configure.json'
         if not config_stamp.exists() or json.loads(config_stamp.read_text()) != configure:
             subprocess.run(configure, cwd=build, check=True)

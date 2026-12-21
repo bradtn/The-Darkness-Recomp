@@ -42,12 +42,12 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include "guest_read_macos.h"
 namespace RenderWitness = DarkRecomp::Native::RenderFrameWitness;
 #define SIMDE_ENABLE_NATIVE_ALIASES
 #include <x86/sse.h>
-#include "platform/macos/floating_point.h"
+#include "floating_point.h"
 #undef _mm_getcsr
 #undef _mm_setcsr
 #define _mm_getcsr DarkMacGetMxcsr
@@ -1163,14 +1163,14 @@ namespace {
 // Observe the exact queue record already selected by the original guest,
 // without a kernel query, permanent permission cache, or guest write. Keep
 // memcpy out of the SEH function so optimized loads remain under its handler.
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 __declspec(noinline) void copyJobBytes(void* output, const void* input, size_t size) {
     std::memcpy(output, input, size);
 }
 #endif
 bool jobBytes(uint8_t* base, uint64_t address, void* output, size_t size) {
     if (!base || !address || address >= 0x100000000ull || size > 0x100000000ull - address) return false;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     return DarkRecomp::Native::readGuestMac(base,address,output,size);
 #else
     __try {
@@ -1182,7 +1182,7 @@ bool jobBytes(uint8_t* base, uint64_t address, void* output, size_t size) {
     }
 #endif
 }
-#if !defined(__APPLE__) && DARK_RUST_RESOURCE_WAIT
+#if !DARK_HOST_POSIX && DARK_RUST_RESOURCE_WAIT
 bool resourceWaitEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("DARK_RESOURCE_WAIT");
@@ -1329,7 +1329,7 @@ PPC_FUNC(sub_82299EA0) {
         uint32_t(ctx.lr) == 0x825A2E18 && DarkRecomp::Native::queuedSubtitleContext(base,
         executingPromptManager->manager, ctx.r3.u32, executingPromptManager->generation);
     const DarkRecomp::Native::ScopedSubtitleRenderContext subtitleScope(subtitle);
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
     // Screen-space depth fog (native_layer.h): while a fog run is held, the
     // elements of a record are executed from here as the original executes
     // them, one 8225E2F0 each, except those the run is known to cover. The
@@ -1399,7 +1399,7 @@ PPC_FUNC(sub_828AC000) {
         job.haveBusyByte ? "guest dependency busy byte" : nullptr);
     // Original SDK Sleep wrapper; keep the wait and full original ABI intact.
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::sleep,ctx.r13.u32==0x7FF00000);
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
     // The token predates the original predicate check, so a notification
     // between that check and arming cannot be lost. The guest still rechecks
     // its own busy byte after every return, including spurious wakeups.
@@ -1609,7 +1609,7 @@ void SelectNativeMaterialModeMidAsmHook(PPCRegister& requested, PPCRegister& sup
         if (available) requested.u64 = mode;
     }
 }
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 // The velocity ("MotionMap") geometry pass feeds only the final composite's
 // motion-blur input. With motion blur off, the composite permutation chosen
 // for this logical frame does not sample it (graphicsFragmentFlags), so the
@@ -1678,7 +1678,7 @@ PPC_FUNC(sub_821F1548) {
     DarkRecomp::Native::StallProfiler::Scope stallJob(DarkRecomp::Native::StallProfiler::Section::Guest,
         "guest resource job wait/execute", 0x821F1548, uint32_t(ctx.lr), ctx.r3.u32, "guest resource job ID");
     __imp__sub_821F1548(ctx, base);
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 }
 extern "C" PPC_FUNC(__imp__sub_822322A8);
 PPC_FUNC(sub_822322A8) {
@@ -1756,7 +1756,7 @@ PPC_FUNC(sub_82765410) {
 }
 extern "C" PPC_FUNC(__imp__sub_8224A2E8);
 extern "C" PPC_FUNC(__imp__sub_8224DAE0);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 PPC_FUNC(sub_8224DAE0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224DAE0", 0x8224DAE0, uint32_t(ctx.lr));
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::descriptor);
@@ -1778,7 +1778,7 @@ __declspec(noinline) static void observeDescriptor8224DAE0(PPCContext& ctx, uint
             observation.attributesAddress, observation.matricesAddress, observation.input.enabledCoordinates);
     }
 }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 extern "C" PPC_FUNC(__imp__sub_8224A0A8);
 PPC_FUNC(sub_8224A0A8) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A0A8", 0x8224A0A8, uint32_t(ctx.lr));
@@ -1810,7 +1810,7 @@ __declspec(noinline) static void observeConversion8224A0A8(PPCContext& ctx, uint
             observation.comparison, observation.constants.vectorCount, observation.sourceAddress, observation.deviceAddress);
     }
 }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 PPC_FUNC(sub_8224A2E8) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A2E8", 0x8224A2E8, uint32_t(ctx.lr));
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::textures);
@@ -1841,7 +1841,7 @@ __declspec(noinline) static void observeTextures8224A2E8(PPCContext& ctx, uint8_
         if (enabled) captureTextureConstants(++calls, base, observation);
     }
 }
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 PPC_FUNC(sub_8224A2E8) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A2E8", 0x8224A2E8, uint32_t(ctx.lr));
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::textures);
@@ -1875,7 +1875,7 @@ extern "C" PPC_FUNC(__imp__sub_82868FE8);
 PPC_FUNC(sub_82868FE8) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82868FE8", 0x82868FE8, uint32_t(ctx.lr));
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::indexed);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     const bool storedShape = drawingGeometry && drawingGeometry->matches(uint32_t(ctx.lr),
         ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32);
     // Count the real SDK draw intent before any native geometry/binding
@@ -1905,7 +1905,7 @@ PPC_FUNC(sub_82868FE8) {
             ctx.r5.u32,ctx.r6.u32,ctx.r7.u32);
         if(indices) {
             const auto mode=_mm_getcsr();
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,indices,ctx.r7.u32,&source);
 #else
             DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,indices,ctx.r7.u32);
@@ -1915,7 +1915,7 @@ PPC_FUNC(sub_82868FE8) {
     }
     // Observe the engine's actual indexed call, after its early-out checks
     // and buffer binding. This does not interpret the Xbox command stream.
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if (ctx.r7.u32 && storedShape) {
         DarkRecomp::Native::StoredDraw owned;
         const uint32_t device = ctx.r3.u32;
@@ -1925,7 +1925,7 @@ PPC_FUNC(sub_82868FE8) {
             // 82868FE8 consumes the buffer bound at device+12428. Match
             // that object as well as the resource ID preserved at entry.
             try {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
                 if (DarkMacStoredDrawIntoEnabled())
                     drawingGeometry->resolveInto(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
                         ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428),owned);
@@ -2039,7 +2039,7 @@ PPC_FUNC(sub_82868FE8) {
         }
         _mm_setcsr(mode);
     }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Finish before returning to guest execution, which can reach a frame
     // boundary. No successful draw remains outstanding at part.last.
     if (!ctx.r7.u32) source.empty();
@@ -2057,7 +2057,7 @@ PPC_FUNC(sub_828630D8) {
     // and rejects empty regions. Capture at its completed clipping boundary.
     const bool observe=DarkRecomp::Native::enginePreviewEnabled() &&
         (uint32_t(ctx.lr)==0x822419E8 || uint32_t(ctx.lr)==0x82239A00);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // The two proved callers publish only their completed nonempty clear at
     // the mid-hook. A new caller must not silently bypass source accounting.
     {
@@ -2082,7 +2082,7 @@ extern "C" PPC_FUNC(__imp__sub_82865FD0);
 PPC_FUNC(sub_82865FD0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82865FD0", 0x82865FD0, uint32_t(ctx.lr));
     captureWorldBoundary(0x82865FD0,ctx,base);
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     {
         // The stack argument is a capture read too; reserve observation before
         // evaluating it, without extending the lease across original code.
@@ -2108,7 +2108,7 @@ extern "C" PPC_FUNC(__imp__sub_82867620);
 extern "C" PPC_FUNC(__imp__sub_828709C0);
 PPC_FUNC(sub_828709C0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_828709C0", 0x828709C0, uint32_t(ctx.lr));
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,true,ctx.r3.u32);
 #else
     DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,true);
@@ -2118,7 +2118,7 @@ PPC_FUNC(sub_828709C0) {
 extern "C" PPC_FUNC(__imp__sub_828708E0);
 PPC_FUNC(sub_828708E0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_828708E0", 0x828708E0, uint32_t(ctx.lr));
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,false,ctx.r3.u32);
 #else
     DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,false);
@@ -2127,7 +2127,7 @@ PPC_FUNC(sub_828708E0) {
 }
 PPC_FUNC(sub_82867620) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82867620", 0x82867620, uint32_t(ctx.lr));
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::PreviewCaptureBoundary boundary(DarkRecomp::Native::PreviewCaptureBoundaryKind::originalSdk);
     RenderWitness::SwapScope swap(ctx,base,ctx.r3.u32,ctx.r4.u32,ctx.lr,boundary.captureAllowed());
     if(boundary.captureAllowed())captureWorldBoundary(0x82867620,ctx,base);
@@ -2167,7 +2167,7 @@ PPC_FUNC(sub_82241A68) {
     // Before world submission takes over, the outer engine pageflip entry is
     // the existing frame terminator. This path also runs with preview disabled.
     // Boundaries are entry-to-entry: original pageflip/SDK waits remain counted.
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     const bool outerTerminator=!DarkRecomp::Native::previewWorldActive();
     DarkRecomp::Native::PreviewCaptureBoundary boundary(DarkRecomp::Native::PreviewCaptureBoundaryKind::outerPageFlip,outerTerminator);
     if(boundary.captureAllowed()&&outerTerminator) {
@@ -2205,7 +2205,7 @@ static void publishImageUpload(DarkRecomp::Native::TextureUpload& upload,uint8_t
     try {
         const auto resource=uploadResource(base,owner);
         if(auto image=upload.finish(resource))DarkRecomp::Native::previewPublishTexture(upload.id(),resource,std::move(image));
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         else {static std::atomic<unsigned> failures{};if(failures++<32)
             std::fprintf(stderr,"[EngineImageUpload] incomplete id=%u resource=%08X reason=%s\n",upload.id(),resource,upload.error()?upload.error():"missing completion");}
 #else
@@ -2318,7 +2318,7 @@ PPC_FUNC(sub_8279A7A8) {
     olderSelectedIndex = ctx.r3.u32;
     olderSelectedValid = true;
 }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define TRACE_IMAGE_RETURN(address) \
     extern "C" PPC_FUNC(__imp__sub_##address); \
     PPC_FUNC(sub_##address) { \
@@ -2445,7 +2445,7 @@ PPC_FUNC(sub_828AAAB8) {
 
 // Observe original free/ready-list transfers, without changing their event,
 // lock, register, or list behavior. Paired records expose a blocked original.
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define TRACE_FRAME_QUEUE(address,takesFrame) \
     extern "C" PPC_FUNC(__imp__sub_##address); \
     PPC_FUNC(sub_##address) { \
@@ -2476,7 +2476,7 @@ TRACE_FRAME_QUEUE(825A3FD8,true)
 TRACE_FRAME_QUEUE(825A43B0,true)
 TRACE_FRAME_QUEUE(825A45A8,false)
 TRACE_FRAME_QUEUE(825A46A0,false)
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define TRACE_SCENE_GATE(address,frameReg) \
     extern "C" PPC_FUNC(__imp__sub_##address); \
     PPC_FUNC(sub_##address) { \
@@ -2506,7 +2506,7 @@ TRACE_SCENE_GATE(820F9818,r4)
 TRACE_SCENE_GATE(820C5618,r4)
 TRACE_SCENE_GATE(820C4470,r5)
 TRACE_SCENE_GATE(820FA490,r4)
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define TRACE_CLIENT_GATE(address,hasFrame) \
     extern "C" PPC_FUNC(__imp__sub_##address); \
     PPC_FUNC(sub_##address) { \
@@ -2564,7 +2564,7 @@ void captureCinematicSync(uint64_t sequence,uint32_t function,bool returned,uint
     }catch(...){}
     _mm_setcsr(mode);
 }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #define TRACE_CINEMATIC_SYNC(address,isMessage) \
     extern "C" PPC_FUNC(__imp__sub_##address); \
     PPC_FUNC(sub_##address) { \
@@ -2746,7 +2746,7 @@ PPC_FUNC(sub_825DD940) {
     const auto mode=_mm_getcsr();const auto id=word(base,ctx.r6.u32);
     _mm_setcsr(mode);__imp__sub_825DD940(ctx,base);
     const auto returnedMode=_mm_getcsr();
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::previewBeginHistogram(id-0x80000000u,{&ctx,base,0,RenderWitness::Kind::query});
 #else
     DarkRecomp::Native::previewBeginHistogram(id-0x80000000u);
@@ -2756,7 +2756,7 @@ PPC_FUNC(sub_825DD940) {
 PPC_FUNC(sub_825DD948) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_825DD948", 0x825DD948, uint32_t(ctx.lr));
     __imp__sub_825DD948(ctx,base);const auto mode=_mm_getcsr();
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::previewEndHistogram({&ctx,base,0,RenderWitness::Kind::query});_mm_setcsr(mode);
 #else
     DarkRecomp::Native::previewEndHistogram();_mm_setcsr(mode);
@@ -2793,7 +2793,7 @@ extern "C" PPC_FUNC(__imp__sub_827646F0);
 PPC_FUNC(sub_827646F0) {
     const uint32_t id=ctx.r4.u32;
     const auto originalMode=_mm_getcsr();
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::previewBeginFlare(id,{&ctx,base,0,RenderWitness::Kind::query});_mm_setcsr(originalMode);
     __imp__sub_827646F0(ctx,base);
     const auto returnedMode=_mm_getcsr();

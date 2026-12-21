@@ -1,6 +1,6 @@
 #include "subtitle_font.h"
 #include <windows.h>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <CoreText/CoreText.h>
 #include <CoreGraphics/CoreGraphics.h>
 #else
@@ -44,7 +44,7 @@ std::optional<uint32_t> russianSubtitleCodepoint(uint16_t slot) noexcept {
     return {};
 }
 namespace {
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
 #endif
 struct Cell {
@@ -197,7 +197,7 @@ std::shared_ptr<Definition> snapshot(uint8_t* base,uint32_t font,const char*& re
     }
     reason="metadata-valid";return result;
 }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 struct Rasterizer {
     CTFontRef font=nullptr;
     bool target=false;
@@ -510,7 +510,7 @@ std::shared_ptr<const ColorImage> subtitleFontReplacementFor(uint32_t textureId,
     // The registry keeps weak and owning references to the source image; a
     // draw's reference may own nothing (unowned_reference.h).
     try {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         const auto& owner = source; // Metal packets already retain each sampled image.
 #else
         const auto owner = ownerOf(source);

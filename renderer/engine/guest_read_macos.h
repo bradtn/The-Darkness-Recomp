@@ -1,5 +1,5 @@
 #pragma once
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <algorithm>
 #include <array>
 #include <cstring>

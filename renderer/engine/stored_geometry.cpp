@@ -11,7 +11,7 @@
 #include <iterator>
 #include <utility>
 #include <vector>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <windows.h>
 #endif
 
@@ -31,7 +31,7 @@ bool read(uint8_t* base, uint32_t address, uint32_t& result) {
 }
 bool live(uint8_t* base, uint32_t address, uint32_t id, std::array<uint8_t, 108>& resource) {
     if (!id || id >= 65536) return false;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Only these six metadata reads share the mapping lease. Callers may
     // already own their cache mutex; this helper never acquires it or waits
     // for a job, and releases the lease before returning to cache operations.

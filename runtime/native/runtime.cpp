@@ -11,10 +11,14 @@
 #include "language_settings.h"
 #include "native_menu_text.h"
 #include <array>
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 #include <dbghelp.h>
 #else
 #include <sys/mman.h>
+#if !defined(__APPLE__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -34,17 +38,23 @@ Memory* memory = nullptr;
 thread_local PPCContext* currentContext = nullptr;
 
 Memory::Memory() {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Apple Silicon uses 16 KiB host pages. A/C are real shared aliases;
     // the 4 KiB-biased E alias is translated by PPCGuestPointer in both AOT
-    // accesses and native runtime boundaries.
+    // accesses and native runtime boundaries. Linux/Android hosts with 4 KiB
+    // pages map E as a real alias at byte offset 4096, like Windows.
     base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_RESERVE, PAGE_NOACCESS));
     if (!base_) throw std::runtime_error("Cannot reserve the 4 GB guest address space");
+#if defined(__APPLE__)
     char name[80];
     std::snprintf(name, sizeof(name), "/darkrecomp-%u-%llu", GetCurrentProcessId(),
                   static_cast<unsigned long long>(GetTickCount64()));
     int backing = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (backing >= 0) shm_unlink(name);
+#else
+    // Bionic has no shm_open; an anonymous memfd is the physical store.
+    int backing = int(syscall(SYS_memfd_create, "darkrecomp-guest", 0));
+#endif
     try {
         if (backing < 0 || ftruncate(backing, 0x20000000))
             throw std::runtime_error("Cannot create guest physical memory backing");
@@ -53,6 +63,13 @@ Memory::Memory() {
                      MAP_FIXED | MAP_SHARED, backing, 0) == MAP_FAILED)
                 throw std::runtime_error("Cannot map guest physical alias");
         }
+#if !defined(__APPLE__)
+        if (sysconf(_SC_PAGESIZE) != 4096)
+            throw std::runtime_error("The E physical alias needs 4 KiB host pages");
+        if (mmap(PPCGuestPointer(base_, 0xe0000000u), 0x1ffff000, PROT_NONE,
+                 MAP_FIXED | MAP_SHARED, backing, 4096) == MAP_FAILED)
+            throw std::runtime_error("Cannot map the guest E physical alias");
+#endif
         close(backing); backing = -1;
         if (!commit(0x10000, 0x0fff0000) || !commit(0x10000000, 0x20000000))
             throw std::runtime_error("Cannot commit the title guest arenas");
@@ -128,7 +145,7 @@ Memory::~Memory() {
     releaseAddressSpace();
 }
 void Memory::releaseAddressSpace() {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if (base_) VirtualFree(base_, 0, MEM_RELEASE);
 #else
     for(const auto& [offset,mapped]:memoryViews_) {
@@ -473,7 +490,7 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
     const DWORD executableLength = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
     if (executableLength && executableLength < std::size(executable)) {
         auto bundledAssets = std::filesystem::path(executable).parent_path();
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         // Resource files belong outside the signed executable directory.
         if (bundledAssets.filename() == "MacOS")
             bundledAssets = bundledAssets.parent_path() / "Resources";
@@ -591,7 +608,7 @@ LONG exceptionFilter(EXCEPTION_POINTERS* exception) {
                     unsigned(info.State), unsigned(info.Protect), unsigned(info.Type));
         }
     }
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
     if (exception->ContextRecord) {
         auto* rip = reinterpret_cast<const unsigned char*>(exception->ContextRecord->Rip);
         fprintf(stderr, " rip-bytes=%02X %02X %02X %02X %02X %02X %02X %02X",

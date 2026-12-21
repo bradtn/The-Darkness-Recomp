@@ -4,7 +4,7 @@
 #include "audio_driver.h"
 #include "audio_resampler_trace.h"
 #include "audio_refill_trace.h"
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include "render_frame_witness.h"
 #endif
 #include "input.h"
@@ -16,7 +16,7 @@
 #include "native_timed_wait.h"
 #include "renderer/engine/engine_performance.h"
 #include "renderer/engine/subtitle_font.h"
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
 #include "renderer/d3d11/display_context_d3d11.h"
 #endif
 #include "objects.h"
@@ -24,8 +24,8 @@
 #include "ppc_image_metadata.h"
 #include "ppc_recomp_shared.h"
 #include <cstdio>
-#if defined(__APPLE__)
-#include "platform/macos/thread_diagnostics.h"
+#if DARK_HOST_POSIX
+#include "thread_diagnostics.h"
 #include "application_thread_qos.h"
 #include <codecvt>
 #include <locale>
@@ -45,7 +45,7 @@
 #include <bit>
 #include <cmath>
 #include <float.h>
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <intrin.h>
 #endif
 #include <list>
@@ -1119,7 +1119,7 @@ bool achievementSpansOverlap(uint32_t a, uint32_t aBytes, uint32_t b, uint32_t b
 }
 std::u16string achievementWide(std::string_view text) {
     if (text.empty()) return {};
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> converter;
     try { return converter.from_bytes(text.data(), text.data() + text.size()); }
     catch (const std::range_error&) { return {}; }
@@ -1934,7 +1934,7 @@ PPC_FUNC(__imp__NetDll_XNetRandom) {
 namespace DarkRecomp::Native {
 void DarkRecomp::Native::setNativeDisplayContext(DarkRecomp::CDisplayContextD3D11* display) { nativeDisplay = display; }
 void DarkRecomp::Native::nativeDisplayPresent() {
-#if !defined(__APPLE__)
+#if !DARK_HOST_POSIX
     if (nativeDisplay) nativeDisplay->Present();
 #endif
 }
@@ -2839,7 +2839,7 @@ PPC_FUNC(__imp__KeGetCurrentProcessType) { StallProfiler::Scope stallProfile(Sta
 PPC_FUNC(__imp__KeQueryPerformanceCounter) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = PPCQueryTimebase(); }
 PPC_FUNC(__imp__VdSwap) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr));
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::Native::RenderFrameWitness::vdSwap(ctx, base);
 #endif
 }
@@ -3326,7 +3326,7 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
     if (!ctx.r5.u32) { ctx.r3.u64 = 0xc000000d; return; }
     const int64_t ticks = int64_t(PPC_LOAD_U64(ctx.r5.u32));
     const BOOL alertable = ctx.r4.u32 != 0;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::MacThreadDiagnostics::DelayScope delayDiagnostics(ticks, alertable);
 #endif
     if (ticks == 0) {
@@ -3334,7 +3334,7 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
         StallProfiler::Scope wait(StallProfiler::Section::Wait, "SleepEx(yield)",
             ctx.lastFunction, uint32_t(ctx.lr));
         ctx.r3.u64 = SleepEx(0, alertable) == WAIT_IO_COMPLETION ? 0xc0 : 0;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         delayDiagnostics.finish(ctx.r3.u64 == 0xc0 ? DarkRecomp::MacThreadDiagnostics::Completion::apc
                                                   : DarkRecomp::MacThreadDiagnostics::Completion::ordinary);
 #endif
@@ -3368,7 +3368,7 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
     due.QuadPart = ticks;
     DWORD result;
     if (lease.handle && SetWaitableTimer(lease.handle, &due, 0, nullptr, nullptr, FALSE)) {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         delayDiagnostics.timerPath(lease.cached, true);
 #endif
         // Keep the original signed 100 ns interval: negative is relative,
@@ -3379,13 +3379,13 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
             result = WaitForSingleObjectEx(lease.handle, INFINITE, alertable);
         }
         if (result == WAIT_FAILED) {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
             delayDiagnostics.finish(DarkRecomp::MacThreadDiagnostics::Completion::failed);
 #endif
             PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "Native delay timer wait failed");
         }
     } else {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         delayDiagnostics.timerPath(lease.cached, false);
 #endif
         // Older Windows versions lack high-resolution timers. Preserve the
@@ -3396,7 +3396,7 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
         result = SleepEx(timeout, alertable);
     }
     ctx.r3.u64 = result == WAIT_IO_COMPLETION ? 0xc0 : 0;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     delayDiagnostics.finish(result == WAIT_IO_COMPLETION ? DarkRecomp::MacThreadDiagnostics::Completion::apc
                                                         : DarkRecomp::MacThreadDiagnostics::Completion::ordinary);
 #endif
@@ -3440,7 +3440,7 @@ static DWORD WINAPI guestThreadMain(void* raw) {
         result = callGuestThread(start.get());
     }
     catch (const ThreadExit& exit) { result = exit.code; }
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     DarkRecomp::MacThreadDiagnostics::flushCurrentThread("guest_thread_exit");
 #endif
     if (start->object && start->object->guestAddress) {
@@ -3644,7 +3644,7 @@ PPC_FUNC(__imp__KeSetBasePriorityThread) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     auto thread = referencedThread(ctx.r3.u32);
     if (!thread) PPC_RECOMP_FAILURE(ctx, ctx.r3.u32, "unknown thread object in priority change");
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     std::optional<ApplicationThreadQos::PriorityLock> priorityLock;
     if (ApplicationThreadQos::enabled() && thread->applicationSystemWorker)
         priorityLock.emplace();
@@ -3652,7 +3652,7 @@ PPC_FUNC(__imp__KeSetBasePriorityThread) {
     int32_t previous = thread->priority;
     int32_t priority = ctx.r4.s32;
     bool preservedNormalPriority = false;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     if (priorityLock) {
         const bool nonSelf = priorityLock->knownNonSelf(thread.get(), [](const void* target) noexcept {
             return ApplicationThreadQos::Detail::canonicalNonSelf(currentThread.get(), target);

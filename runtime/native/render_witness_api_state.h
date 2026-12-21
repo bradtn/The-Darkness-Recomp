@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace DarkRecomp::Native::RenderFrameWitness::Detail {
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
 extern bool systemFenvPolicy; // Configured once before guest workers.
 #endif
 struct SystemFenvProvider {
@@ -13,7 +13,7 @@ struct SystemFenvProvider {
 };
 // Internal observer boundary, shared with its direct state-preservation tests.
 template<class Provider=SystemFenvProvider> struct BasicApiState {
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if DARK_HOST_POSIX && defined(__aarch64__)
     uint64_t control=0,status=0;
     int* errorSlot=nullptr;
     std::fenv_t environment;

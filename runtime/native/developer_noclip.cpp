@@ -1,4 +1,4 @@
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 #include <intrin.h>
 #endif
 #include "developer_noclip.h"

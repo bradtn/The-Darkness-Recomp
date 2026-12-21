@@ -3,7 +3,7 @@
 #include <cstring>
 
 namespace DarkRecomp::Native {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
 ControllerApi productionControllerApi() {
     ControllerApi api{};
     api.playStation = darkMacControllerIsPlayStation;

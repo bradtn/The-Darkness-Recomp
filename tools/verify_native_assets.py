@@ -101,6 +101,12 @@ if __name__ == '__main__':
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--deployment', default='14.0')
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--groups', default=','.join(ASSET_GROUPS),
+                        help='Comma-separated asset groups (default: all). Android builds skip icon,info.')
     args = parser.parse_args()
-    result = synchronize(args.root, args.build, args.deployment, args.verify)
+    groups = tuple(group for group in args.groups.split(',') if group)
+    unknown = set(groups) - set(ASSET_GROUPS)
+    if unknown:
+        parser.error(f'Unknown asset groups: {sorted(unknown)}')
+    result = synchronize(args.root, args.build, args.deployment, args.verify, groups)
     print(f'Native assets: {len(result["inputs"])} content-verified inputs; {len(result["outputs"])} outputs.')

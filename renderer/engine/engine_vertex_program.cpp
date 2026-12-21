@@ -188,7 +188,7 @@ static bool snapshotEngineVertexBindingsInto(uint8_t* base, EngineVertexBindingS
     incrementBindingCounter(0);
     if (!preparedBinding || preparedBinding->base != base) return false;
     const auto& prepared = *preparedBinding;
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
     // Reuse only mapping/protection ownership for this bounded snapshot. All
     // source checks, the owned constant copy and its full reread stay intact.
     DarkMacGuestMemoryReadLease readLease(DarkMacBatchGuestReadsEnabled(), DarkMacGuestReadSpanCacheEnabled());
@@ -235,7 +235,7 @@ void retainCompletedVertexBinding(uint8_t* base,uint32_t stack) noexcept {
     std::array<uint8_t,4> device{},selected{},active{};
     std::array<uint8_t,48> record{},again{};
     {
-#if defined(__APPLE__)
+#if DARK_HOST_POSIX
         DarkMacGuestMemoryReadLease readLease(DarkMacExtraMetadataLeasesEnabled(),
                                               DarkMacGuestReadSpanCacheEnabled());
         if (!initializedModes(base) || !readSource(base,prepared.source) ||
