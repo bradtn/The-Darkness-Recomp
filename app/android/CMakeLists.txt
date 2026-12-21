@@ -15,5 +15,5 @@ target_include_directories(darkrecomp PRIVATE "${DARK_APP_GLUE}")
 target_link_libraries(darkrecomp PRIVATE DarkVulkan DarkRuntime android log)
 # NativeActivity resolves the entry named by android.app.func_name with dlsym;
 # keep both it and the glue's default entry exported from the static link.
-target_link_options(darkrecomp PRIVATE -u ANativeActivity_onCreate -u DarkActivity_onCreate
+target_link_options(darkrecomp PRIVATE -Wl,-u,ANativeActivity_onCreate -Wl,-u,DarkActivity_onCreate
     -static-libstdc++ -Wl,--no-undefined)
