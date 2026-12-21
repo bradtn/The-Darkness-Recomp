@@ -808,6 +808,7 @@ struct EnginePreviewVulkan::Impl {
     struct Geometry {
         std::shared_ptr<const Native::StoredGeometry> source;
         BufferPtr buffer, cullIndices;
+        VkDeviceSize offset = 0; // Nonzero only for transient (stream ring) geometry.
         uint32_t count = 0;
         uint16_t maximumIndex = 0;
         uint64_t used = 0;
@@ -816,6 +817,10 @@ struct EnginePreviewVulkan::Impl {
     };
     Metal::GeometryLruCache<const Native::StoredGeometry *, Geometry> vertices{256ull * 1024 * 1024};
     Metal::GeometryLruCache<const Native::StoredGeometry *, Geometry> indices{64ull * 1024 * 1024};
+    // Immediate geometry (address 0, id 0) is rebuilt by the title every draw
+    // and never hits the cache. It goes through the per-frame stream ring.
+    std::deque<Geometry> transientGeometry;
+    uint64_t transientUploads = 0;
     struct Surface {
         ImagePtr texture;
         uint32_t width = 0, height = 0;
@@ -845,6 +850,7 @@ struct EnginePreviewVulkan::Impl {
     VkViewport boundViewport{};
     VkRect2D boundScissor{};
     VkBuffer boundVertex = VK_NULL_HANDLE;
+    VkDeviceSize boundVertexOffset = 0;
     struct UniformCache {
         std::array<uint8_t, 4096> bytes{};
         size_t size = 0;
@@ -2512,6 +2518,46 @@ return color;
         ++uploads;
         return t;
     }
+    Geometry &transient(const std::shared_ptr<const Native::StoredGeometry> &source, bool vertex) {
+        Geometry g;
+        g.used = draws;
+        if (vertex) {
+            thread_local std::vector<Native::WorldVertex> converted;
+            converted.clear();
+            if (!Native::decodeWorldVertices(*source, converted))
+                throw std::runtime_error("Original vertex decode failed");
+            if (converted.empty())
+                throw std::runtime_error("Empty world vertex snapshot");
+            g.count = uint32_t(converted.size());
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                const float first = lane < 4 ? converted[0].indices[lane] : converted[0].indices2[lane - 4];
+                g.indexBounds[lane].fill(first);
+            }
+            for (const auto &v : converted)
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    const float value = lane < 4 ? v.indices[lane] : v.indices2[lane - 4];
+                    g.indexBounds[lane][0] = std::min(g.indexBounds[lane][0], value);
+                    g.indexBounds[lane][1] = std::max(g.indexBounds[lane][1], value);
+                }
+            g.bytes = converted.size() * sizeof(converted[0]);
+            const auto slice = stream(g.bytes, 16);
+            std::memcpy(slice.data, converted.data(), g.bytes);
+            g.buffer = slice.owner;
+            g.offset = slice.offset;
+        } else {
+            g.count = uint32_t(source->indices.size());
+            if (!source->indices.empty())
+                g.maximumIndex = *std::max_element(source->indices.begin(), source->indices.end());
+            g.bytes = source->indices.size() * 2;
+            const auto slice = stream(std::max<size_t>(g.bytes, 4), 16);
+            if (g.bytes)
+                std::memcpy(slice.data, source->indices.data(), g.bytes);
+            g.buffer = slice.owner;
+            g.offset = slice.offset;
+        }
+        ++transientUploads;
+        return transientGeometry.emplace_back(std::move(g));
+    }
     Geometry &geometry(const std::shared_ptr<const Native::StoredGeometry> &source, bool vertex) {
         auto &cache = vertex ? vertices : indices;
         if (auto found = cache.find(source.get())) {
@@ -3012,8 +3058,11 @@ return color;
                         return reject("texture dimensionality mismatch " + draw.fragmentName + ":" +
                                       std::to_string(slot));
                 }
-        auto &vb = geometry(g.vertices, true);
-        auto &ib = geometry(g.indices, false);
+        // USER_CLIP 2 binds whole buffers as storage; keep cached geometry there.
+        transientGeometry.clear();
+        auto immediate = [&](const auto &source) { return clipMode != 2 && !source->address && !source->id; };
+        auto &vb = immediate(g.vertices) ? transient(g.vertices, true) : geometry(g.vertices, true);
+        auto &ib = immediate(g.indices) ? transient(g.indices, false) : geometry(g.indices, false);
         for (unsigned lane = 0; lane < draw.options.weights; ++lane)
             for (float index : vb.indexBounds[lane]) {
                 const float address = std::floor(index * draw.constants.vectors[8][3]);
@@ -3108,10 +3157,10 @@ return color;
             vkCmdSetScissor(c, 0, 1, &scissor);
             boundScissor = scissor;
         }
-        if (clipMode != 2 && boundVertex != vb.buffer->buffer) {
-            const VkDeviceSize zero = 0;
-            vkCmdBindVertexBuffers(c, 0, 1, &vb.buffer->buffer, &zero);
+        if (clipMode != 2 && (boundVertex != vb.buffer->buffer || boundVertexOffset != vb.offset)) {
+            vkCmdBindVertexBuffers(c, 0, 1, &vb.buffer->buffer, &vb.offset);
             boundVertex = vb.buffer->buffer;
+            boundVertexOffset = vb.offset;
         }
         worldStateValid = true;
         beginUniforms();
@@ -3153,7 +3202,7 @@ return color;
         if (clipMode == 2)
             vkCmdDraw(c, g.indexCount, 1, 0, 0);
         else {
-            vkCmdBindIndexBuffer(c, ib.buffer->buffer, 0, VK_INDEX_TYPE_UINT16);
+            vkCmdBindIndexBuffer(c, ib.buffer->buffer, ib.offset, VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(c, g.indexCount, 1, g.firstIndex, 0, 0);
         }
         if (hasColor) {
@@ -3773,7 +3822,7 @@ return color;
                      "uploads=%llu bc1=%llu bc3=%llu bcBytes=%llu constantUploads=%llu constantBytes=%llu "
                      "constantSkips=%llu textureBinds=%llu stateBindings=%llu renderPasses=%llu querySegments=%llu "
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
-                     "vertexCache=%zu indexCache=%zu\n",
+                     "vertexCache=%zu indexCache=%zu transientGeometry=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -3783,7 +3832,7 @@ return color;
                      (unsigned long long)queryCounters.renderEncoders, (unsigned long long)queryCounters.segments,
                      imageBytes, imageAllocatedBytes, (unsigned long long)allocator.allocatedBytes,
                      (unsigned long long)allocator.blockBytes, (unsigned long long)allocator.dedicatedCount,
-                     vertices.size(), indices.size());
+                     vertices.size(), indices.size(), (unsigned long long)transientUploads);
     }
 };
 
