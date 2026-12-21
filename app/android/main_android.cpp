@@ -590,6 +590,11 @@ SimpleMesh smokeQuad() {
     return mesh;
 }
 
+bool envFlagSet(const char *name) {
+    const char *value = std::getenv(name);
+    return value && *value && std::strcmp(value, "0") != 0;
+}
+
 // ---- Activity state, touched only on the android_main thread.
 struct App {
     android_app *app = nullptr;
@@ -826,7 +831,8 @@ void android_main(android_app *app) {
         const uint32_t resolutionScale = nativeResolutionScale(renderSize);
         state.renderer = std::make_unique<EnginePreviewVulkan>(
             app->window, renderSize.width, renderSize.height, resolutionScale, std::function<void()>{},
-            smokeMode ? MetalDisplayPrecision::Compatibility8 : MetalDisplayPrecision::Original10);
+            (smokeMode || envFlagSet("DARK_DISPLAY_8BIT")) ? MetalDisplayPrecision::Compatibility8
+                                                          : MetalDisplayPrecision::Original10);
         auto &renderer = *state.renderer;
         std::printf("[Display] window=%ux%u render=%ux%u scale=%u\n", windowWidth, windowHeight, renderSize.width,
                     renderSize.height, resolutionScale);

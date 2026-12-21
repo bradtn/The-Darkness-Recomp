@@ -570,6 +570,7 @@ struct EnginePreviewVulkan::Impl {
         uint32_t stride = 0, textures = 0, cubes = 0;
         uint16_t varyingMask = 0x1ff;
         bool mayDiscard = false, world = false;
+        std::string label; // for pipeline failure reports
     };
     std::unordered_map<VertexKey, Shader, ByteKeyHash> vertexShaders;
     std::unordered_map<FragmentKey, Shader, FragmentHash> fragmentShaders;
@@ -1481,8 +1482,11 @@ struct EnginePreviewVulkan::Impl {
                 presentInfo.pSwapchains = &swapchain;
                 presentInfo.pImageIndices = &present->image;
                 const auto presented = vkQueuePresentKHR(queue, &presentInfo);
-                if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR ||
-                    presented == VK_ERROR_SURFACE_LOST_KHR)
+                if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_ERROR_SURFACE_LOST_KHR
+#if !defined(__ANDROID__)
+                    || presented == VK_SUBOPTIMAL_KHR
+#endif
+                    )
                     swapchainDirty = true;
                 else if (presented != VK_SUCCESS)
                     throw failure("Present Vulkan swapchain image", presented);
@@ -1678,8 +1682,10 @@ NativeRasterOutput rasterMain(VertexInput input){
         const auto key = vertexKey(options, clip, varyingMask);
         if (auto found = vertexShaders.find(key); found != vertexShaders.end())
             return found->second;
-        return vertexShaders.emplace(key, hlsl(vertexSource(options, clip, varyingMask), "rasterMain", true))
-            .first->second;
+        auto &made = vertexShaders.emplace(key, hlsl(vertexSource(options, clip, varyingMask), "rasterMain", true))
+                         .first->second;
+        made.label = "world:clip" + std::to_string(clip);
+        return made;
     }
     Shader *fragmentShader(const Native::WorldDraw &draw, unsigned flags) {
         std::string_view name = draw.fragmentName;
@@ -1767,7 +1773,9 @@ if(!passes)discard;
 #endif
 return color;
 })";
-        return &fragmentShaders.emplace(key, hlsl(source, "pixelMain", false)).first->second;
+        auto &made = fragmentShaders.emplace(key, hlsl(source, "pixelMain", false)).first->second;
+        made.label = std::string(selected->name) + ":" + std::to_string(selected->flags) + (alphaAlways ? "/always" : "");
+        return &made;
     }
 
     // Pipelines. Everything a Metal encoder sets per draw is dynamic state.
@@ -1839,8 +1847,19 @@ return color;
         info.pDynamicState = &dynamic;
         info.layout = layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline),
-              "Create Vulkan pipeline");
+        if (const auto result = vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &pipeline);
+            result != VK_SUCCESS) {
+            std::fprintf(stderr,
+                         "[VulkanPipeline] FAILED result=%d vs=%s stride=%u attributes=%zu varyings=%03x fs=%s "
+                         "fsVaryings=%03x textures=%u cubes=%u color=%u depth=%u blend=%u a2c=%u\n",
+                         int(result), vs.label.empty() ? vs.entry.c_str() : vs.label.c_str(), vs.stride,
+                         vs.attributes.size(), unsigned(vs.varyingMask),
+                         fs ? (fs->label.empty() ? fs->entry.c_str() : fs->label.c_str()) : "-",
+                         fs ? unsigned(fs->varyingMask) : 0u, fs ? fs->textures : 0u, fs ? fs->cubes : 0u,
+                         unsigned(color), unsigned(depth), unsigned(blend.blendEnable), unsigned(alphaToCoverage));
+            std::fflush(stderr);
+            throw failure("Create Vulkan pipeline", result);
+        }
         ++pipelineCompiles;
         return pipeline;
     }
@@ -3330,8 +3349,15 @@ return color;
             acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, current->acquire, VK_NULL_HANDLE, &index);
         timing.drawableWaitMilliseconds =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        if (acquired == VK_SUBOPTIMAL_KHR)
+        if (acquired == VK_SUBOPTIMAL_KHR) {
+#if !defined(__ANDROID__)
+            // Android reports SUBOPTIMAL on every frame when the panel is rotated and
+            // the swapchain keeps an identity transform; window size changes are
+            // caught by layoutPresentation instead.
             swapchainDirty = true;
+#endif
+            acquired = VK_SUCCESS;
+        }
         else if (acquired != VK_SUCCESS) {
             // No drawable: finish the frame's work without presenting.
             if (acquired != VK_ERROR_OUT_OF_DATE_KHR && acquired != VK_ERROR_SURFACE_LOST_KHR)
