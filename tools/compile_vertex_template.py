@@ -10,6 +10,26 @@ import hashlib
 import json
 import re
 
+
+def game_file(root, name):
+    """Resolve a dump path case-insensitively: the Xbox filesystem ignores case,
+    and dumps extracted onto case-sensitive filesystems keep the disc's casing."""
+    path = root / name
+    if path.exists():
+        return path
+    current = root
+    for part in Path(name).parts:
+        exact = current / part
+        if exact.exists():
+            current = exact
+            continue
+        lowered = part.lower()
+        match = next((c for c in current.iterdir() if c.name.lower() == lowered), None) if current.is_dir() else None
+        if match is None:
+            return path
+        current = match
+    return current
+
 ASSETS = {
     'System/Gl/VP.xrg': '7b14a9d6d54833715c70e7dd8dcfdbdf7b3cad467987af999c7b845aa9143095',
     'System/Xenon/VertexProgram/VPDefines_HLSL.xrg': '8f0aa62b00b7ad5f97a06b542156c809641dc986209979f01c2986cc7a90c51c',
@@ -75,7 +95,7 @@ def condition(name):
 def translate(game):
     sources = {}
     for name, expected in ASSETS.items():
-        data = (game / name).read_bytes()
+        data = game_file(game, name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError(f'Original asset changed; review before translating: {name}')
         sources[name] = data.decode('latin-1')

@@ -23,7 +23,7 @@ add_library(DarkRustMovement STATIC IMPORTED GLOBAL)
 set_target_properties(DarkRustMovement PROPERTIES IMPORTED_LOCATION "${DARK_MOVEMENT_LIBRARY}")
 add_dependencies(DarkRustMovement DarkRustMovementBuild)
 target_link_libraries(DarkRuntime PUBLIC DarkRustMovement)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT ANDROID)
     set(DARK_MOVEMENT_TESTS "${DARK_MOVEMENT_ROOT}/movement_tests${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(OUTPUT "${DARK_MOVEMENT_TESTS}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${DARK_MOVEMENT_ROOT}"

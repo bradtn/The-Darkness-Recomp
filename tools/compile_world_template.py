@@ -11,6 +11,26 @@ import re
 import struct
 from compile_vertex_template import ASSETS, parse
 
+
+def game_file(root, name):
+    """Resolve a dump path case-insensitively: the Xbox filesystem ignores case,
+    and dumps extracted onto case-sensitive filesystems keep the disc's casing."""
+    path = root / name
+    if path.exists():
+        return path
+    current = root
+    for part in Path(name).parts:
+        exact = current / part
+        if exact.exists():
+            current = exact
+            continue
+        lowered = part.lower()
+        match = next((c for c in current.iterdir() if c.name.lower() == lowered), None) if current.is_dir() else None
+        if match is None:
+            return path
+        current = match
+    return current
+
 MODES = {'texcoord': 0, 'linear': 1, 'void': 4, 'shadowvolume2': 7, 'mspos': 8, 'constant': 9,
          'wspos': 10, 'normalmap': 11, 'env': 13, 'LightField': 17, 'bumpcubeenv': 18,
          'tslv': 20, 'depthoffset': 22, 'tang_u': 23, 'tang_v': 24, 'Lighting_Nonormal': 16}
@@ -97,7 +117,7 @@ def condition(name):
 def translate(game):
     sources = {}
     for name, expected in WORLD_ASSETS.items():
-        data = (game / name).read_bytes()
+        data = game_file(game, name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError(f'Original asset changed: {name}')
         sources[name] = data.decode('latin-1')

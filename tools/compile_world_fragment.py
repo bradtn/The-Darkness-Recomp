@@ -11,6 +11,26 @@ import json
 import re
 from compile_vertex_template import parse
 
+
+def game_file(root, name):
+    """Resolve a dump path case-insensitively: the Xbox filesystem ignores case,
+    and dumps extracted onto case-sensitive filesystems keep the disc's casing."""
+    path = root / name
+    if path.exists():
+        return path
+    current = root
+    for part in Path(name).parts:
+        exact = current / part
+        if exact.exists():
+            current = exact
+            continue
+        lowered = part.lower()
+        match = next((c for c in current.iterdir() if c.name.lower() == lowered), None) if current.is_dir() else None
+        if match is None:
+            return path
+        current = match
+    return current
+
 ASSETS = {
     'System/Gl/ARB_fragment_program/XREngine_TransparentMesh.fp': '2cb8271a41069b6ffdbb19cf69e926aa34573fa2dd33b73f678f3eeec9dbbb29',
     'System/Gl/ARB_fragment_program/VBOp_FP20_Water.fp': '46d9f43f364c8c7358904e5670d139ed2e9471b84ae9358732fbe713796e7e4d',
@@ -501,7 +521,7 @@ def main():
     args = parser.parse_args()
     sources = {}
     for name, expected in ASSETS.items():
-        data = (args.game_dir / name).read_bytes()
+        data = game_file(args.game_dir, name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError(f'Original shader asset changed: {name}')
         sources[name] = data.decode('latin-1')

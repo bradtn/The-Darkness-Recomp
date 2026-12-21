@@ -12,6 +12,21 @@ import zlib
 from update_native_stamp import ASSET_GROUPS, asset_inputs, file_hash
 
 
+def game_file(root, name):
+    """Case-insensitive dump lookup: see compile_world_fragment.game_file."""
+    current = root
+    for part in Path(name).parts:
+        exact = current / part
+        if exact.exists():
+            current = exact
+            continue
+        match = next((c for c in current.iterdir() if c.name.lower() == part.lower()), None) if current.is_dir() else None
+        if match is None:
+            return root / name
+        current = match
+    return current
+
+
 def generate(root: Path, stage: Path, deployment: str, groups=ASSET_GROUPS) -> None:
     tools, game = root / 'tools', root / 'Darkness'
     shaders, assets = stage / 'native_shaders', stage / 'native_assets'
@@ -29,10 +44,10 @@ def generate(root: Path, stage: Path, deployment: str, groups=ASSET_GROUPS) -> N
             '--subtitle-catalog', root / 'assets/localization/subtitle_menu.json',
             '--output', assets / 'native_menu_text.generated.h')
     if 'video_menu' in groups:
-        run('compile_video_menu.py', '--source', game / 'Content/Gui/CubeWnd.xcr',
+        run('compile_video_menu.py', '--source', game_file(game, 'Content/Gui/CubeWnd.xcr'),
             '--output', assets / 'CubeWnd.pc.xcr', '--russian-output', assets / 'CubeWnd.pc.ru.xcr',
             '--russian-catalog', root / 'assets/localization/native_menu_ru.json',
-            '--archive-source', game / 'Content/Xdf/GameContext_Create.XDF',
+            '--archive-source', game_file(game, 'Content/Xdf/GameContext_Create.XDF'),
             '--archive-output', assets / 'GameContext_Create.pc.xdf')
     if 'icon' in groups:
         run('make_macos_icon.py', root / 'assets/windows/darkrecomp.ico', assets / 'darkrecomp.icns')
