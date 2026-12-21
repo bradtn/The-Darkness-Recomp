@@ -430,23 +430,37 @@ class Allocator {
                 Block block;
                 block.size = blockSize;
                 block.memory = newMemory(type, blockSize, host ? &block.mapped : nullptr);
-                block.free.emplace(0, blockSize);
+                block.addFree(0, blockSize);
                 blockBytes += blockSize;
                 pool.blocks.push_back(std::move(block));
             }
             auto &block = pool.blocks[b];
             if (!block.memory)
                 continue;
-            for (auto it = block.free.begin(); it != block.free.end(); ++it) {
-                const auto start = it->first, end = it->first + it->second;
-                const auto aligned = alignUp(start, requirements.alignment);
-                if (aligned + requirements.size > end)
-                    continue;
-                block.free.erase(it);
+            // Best fit by size: O(log n) instead of a first-fit walk over every
+            // free range (fragmented blocks reached thousands of ranges and
+            // allocation dominated the render thread on handhelds).
+            const VkDeviceSize alignment = std::max<VkDeviceSize>(requirements.alignment, 1);
+            auto fit = block.bySize.lower_bound(requirements.size);
+            unsigned probes = 0;
+            for (; fit != block.bySize.end(); ++fit) {
+                const auto aligned = alignUp(fit->second, alignment);
+                if (aligned + requirements.size <= fit->second + fit->first)
+                    break;
+                // A range at least size+alignment-1 long always fits; jump there.
+                if (++probes == 4) {
+                    fit = block.bySize.lower_bound(requirements.size + alignment - 1);
+                    break;
+                }
+            }
+            if (fit != block.bySize.end()) {
+                const auto start = fit->second, end = fit->second + fit->first;
+                const auto aligned = alignUp(start, alignment);
+                block.removeFree(start);
                 if (aligned > start)
-                    block.free.emplace(start, aligned - start);
+                    block.addFree(start, aligned - start);
                 if (aligned + requirements.size < end)
-                    block.free.emplace(aligned + requirements.size, end - aligned - requirements.size);
+                    block.addFree(aligned + requirements.size, end - aligned - requirements.size);
                 result.memory = block.memory;
                 result.offset = aligned;
                 result.mapped = block.mapped ? block.mapped + aligned : nullptr;
@@ -467,22 +481,24 @@ class Allocator {
             --dedicatedCount;
             return;
         }
-        auto &free = pools[a.pool].blocks[a.block].free;
+        auto &block = pools[a.pool].blocks[a.block];
         auto start = a.offset, size = a.size;
-        auto next = free.lower_bound(start);
-        if (next != free.end() && next->first == start + size) {
+        auto next = block.free.lower_bound(start);
+        if (next != block.free.end() && next->first == start + size) {
             size += next->second;
-            next = free.erase(next);
+            const auto merged = next->first;
+            ++next;
+            block.removeFree(merged);
         }
-        if (next != free.begin()) {
+        if (next != block.free.begin()) {
             auto previous = std::prev(next);
             if (previous->first + previous->second == start) {
                 start = previous->first;
                 size += previous->second;
-                free.erase(previous);
+                block.removeFree(start);
             }
         }
-        free.emplace(start, size);
+        block.addFree(start, size);
     }
 
   private:
@@ -490,7 +506,18 @@ class Allocator {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize size = 0;
         uint8_t *mapped = nullptr;
-        std::map<VkDeviceSize, VkDeviceSize> free;
+        std::map<VkDeviceSize, VkDeviceSize> free;           // offset -> size
+        std::multimap<VkDeviceSize, VkDeviceSize> bySize;   // size -> offset
+        void addFree(VkDeviceSize offset, VkDeviceSize size) {
+            free.emplace(offset, size);
+            bySize.emplace(size, offset);
+        }
+        void removeFree(VkDeviceSize offset) {
+            const auto found = free.find(offset);
+            for (auto [it, end] = bySize.equal_range(found->second); it != end; ++it)
+                if (it->second == offset) { bySize.erase(it); break; }
+            free.erase(found);
+        }
     };
     struct Pool {
         uint32_t type = 0;
