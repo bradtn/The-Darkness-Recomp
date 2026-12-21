@@ -69,6 +69,11 @@ layout(push_constant) uniform Transfer {vec4 region;vec4 originScale;};
 layout(location=0) out vec4 result;
 void main() {result=vec4(texelFetch(source,ivec2(uvec2(gl_FragCoord.xy-originScale.xy+region.xy)),0).r*originScale.z);}
 )GLSL";
+// Fragment stage for a depth-only draw inside a color pass (writes masked off).
+inline constexpr char maskedColor[] = R"GLSL(#version 450
+layout(location=0) out vec4 result;
+void main() {result=vec4(1);}
+)GLSL";
 inline constexpr char logicalBloomFragment[] = R"GLSL(#version 450
 layout(set=0,binding=0) uniform sampler2D source;
 layout(push_constant) uniform Control {uvec4 control;};

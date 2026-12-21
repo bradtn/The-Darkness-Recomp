@@ -789,7 +789,7 @@ struct EnginePreviewVulkan::Impl {
     std::unordered_map<FragmentKey, Shader, FragmentHash> fragmentShaders;
     struct NativeShaders {
         Shader simpleVertex, alphaFragment, colorFragment, videoFragment, screenVertex, transferColor,
-            transferDepth, logicalBloom, clearVertex, clearFragment, display, displayTexel, fxaa;
+            transferDepth, maskedColor, logicalBloom, clearVertex, clearFragment, display, displayTexel, fxaa;
     } native;
     struct Pipeline {
         VkPipeline state = VK_NULL_HANDLE;
@@ -1415,6 +1415,7 @@ struct EnginePreviewVulkan::Impl {
         native.screenVertex = glsl(G::screenVertex, true);
         native.transferColor = glsl(G::transferColor, false);
         native.transferDepth = glsl(G::transferDepth, false);
+        native.maskedColor = glsl(G::maskedColor, false);
         native.logicalBloom = glsl(G::logicalBloomFragment, false);
         native.clearVertex = glsl(G::clearVertex, true);
         native.clearFragment = glsl(G::clearFragment, false);
@@ -1840,12 +1841,14 @@ struct EnginePreviewVulkan::Impl {
                 pendingClears.clear();
             }
     }
-    const bool mergeDepthOnlyDraws = [] {
+    const int mergeDepthOnlyDraws = [] {
         // Off by default: it broke textures and froze gameplay on the Thor.
+        // 1 gives merged draws a constant fragment shader; 2 leaves the
+        // pipeline without a fragment stage, as the broken build did.
         const char *value = std::getenv("DARK_VULKAN_MERGE_DEPTH_ONLY");
-        return value && std::strcmp(value, "1") == 0;
+        return value ? std::atoi(value) : 0;
     }();
-    uint64_t mergedDepthOnlyDraws = 0;
+    uint64_t mergedDepthOnlyDraws = 0, lostQueries = 0;
     static constexpr uint32_t passProfileLimit = 256;
     const bool passProfile = [] {
         const char *value = std::getenv("DARK_VULKAN_PASS_PROFILE");
@@ -2055,16 +2058,28 @@ struct EnginePreviewVulkan::Impl {
                 for (auto slot : query.segments)
                     used = std::max(used, slot + 1);
             if (used) {
-                std::vector<uint64_t> samples(used);
-                const auto result = vkGetQueryPoolResults(device, f.occlusion, 0, used, used * sizeof(uint64_t),
-                                                          samples.data(), sizeof(uint64_t),
-                                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                // The fence has signalled, so results are ready. Never wait: a
+                // query the driver lost would block the frame loop forever.
+                std::vector<std::array<uint64_t, 2>> samples(used);
+                const auto result = vkGetQueryPoolResults(device, f.occlusion, 0, used, used * sizeof(samples[0]),
+                                                          samples.data(), sizeof(samples[0]),
+                                                          VK_QUERY_RESULT_64_BIT |
+                                                              VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                const bool readable = result == VK_SUCCESS || result == VK_NOT_READY;
                 for (auto &query : f.queries) {
                     uint64_t total = 0;
-                    for (auto slot : query.segments)
-                        total += samples[slot];
+                    for (auto slot : query.segments) {
+                        if (samples[slot][1]) {
+                            total += samples[slot][0];
+                            continue;
+                        }
+                        // Lost result: report the object as visible.
+                        total += uint64_t(f.scale) * f.scale;
+                        if (!lostQueries++)
+                            std::fprintf(stderr, "[VulkanQuery] occlusion result missing after the fence\n");
+                    }
                     // Samples count physical pixels; the engine expects logical ones.
-                    if (result == VK_SUCCESS && query.query && query.query->result)
+                    if (readable && query.query && query.query->result)
                         query.query->result->samples.store(total / (uint64_t(f.scale) * f.scale),
                                                            std::memory_order_release);
                 }
@@ -2493,9 +2508,11 @@ return color;
             blend.colorWriteMask = 0;
             blend.blendEnable = VK_FALSE;
         }
+        // Without a game fragment shader there is no alpha to derive coverage from;
+        // an undefined one would drop the depth writes.
         Pipeline compiled;
         compiled.state = createPipeline(vs, fs, vs.world ? worldLayout : nativeLayout, color, depth, blend,
-                                        (flags & 1) != 0);
+                                        (flags & 1) != 0 && !(unusedColor && (!fs || !fs->world)));
         // Executable reflection from the optimized SPIR-V, as Metal reflects
         // the compiled program: declared but dead samples are not required.
         if (fs && fs->world) {
@@ -2976,7 +2993,9 @@ return color;
         auto &cache = uniformCache[slot];
         if (size > uniformRanges[slot])
             throw std::logic_error("Vulkan uniform exceeds its binding range");
-        if (cache.valid && cache.size == size && !std::memcmp(cache.bytes.data(), data, size)) {
+        // A sparse bank upload leaves unread rows of its block stale, so a full
+        // upload may only reuse a block whose every row was written.
+        if (cache.valid && cache.size == size && cache.written.all() && !std::memcmp(cache.bytes.data(), data, size)) {
             ++constantSkips;
             return;
         }
@@ -3241,7 +3260,10 @@ return color;
             unusedColor = true;
             ++mergedDepthOnlyDraws;
         }
-        const auto &p = pipeline(vs, fs, color ? color->format : VK_FORMAT_UNDEFINED,
+        const Shader *pipelineFragment = fs;
+        if (unusedColor && !fs && mergeDepthOnlyDraws == 1)
+            pipelineFragment = &native.maskedColor;
+        const auto &p = pipeline(vs, pipelineFragment, color ? color->format : VK_FORMAT_UNDEFINED,
                                  depth ? depth->format : VK_FORMAT_UNDEFINED, flags, a, false, unusedColor);
         const uint32_t requiredTextures = p.textures, requiredCubes = p.cubes;
         struct ColorLookup {
@@ -4007,8 +4029,8 @@ return color;
             swapchainDirty = true;
     }
     void setWindow(void *next) {
-        if (frameOpen)
-            throw std::logic_error("Cannot change the Vulkan window during a frame");
+        // Android can take the window between two parts of a frame. The parts
+        // recorded so far are submitted; the rest continue in a new buffer.
 #if !defined(__ANDROID__)
         if (next)
             throw std::invalid_argument("Vulkan window presentation is implemented for Android only");
@@ -4166,7 +4188,7 @@ return color;
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
                      "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
-                     "resourceSetReuses=%llu mergedDepthOnly=%llu\n",
+                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -4180,7 +4202,8 @@ return color;
                      (unsigned long long)passBreaks.barrier, (unsigned long long)passBreaks.target,
                      (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
-                     (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws);
+                     (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws,
+                     (unsigned long long)lostQueries);
     }
 };
 

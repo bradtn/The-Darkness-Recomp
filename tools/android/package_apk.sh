@@ -14,7 +14,8 @@ label="The Darkness"
 library="$build/arm64/app/android/libdarkrecomp.so"
 assets="$build/arm64/native_assets"
 output="$build/TheDarkness.apk"
-version_code="$(date -u +%y%m%d%H)"
+# Ten-minute steps: two builds in one hour still get different codes.
+version_code="$(date -u +%y%m%d%H%M | cut -c1-9)"
 version_name="0.1-android"
 keystore="${DARK_ANDROID_KEYSTORE:-$build/android-debug.keystore}"
 while [[ $# -gt 0 ]]; do
