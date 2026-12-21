@@ -1765,6 +1765,13 @@ struct EnginePreviewVulkan::Impl {
                                    (depthInfo.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 32u : 0u);
             current->passRecords.push_back({extent.width, extent.height,
                                             color.image ? uint32_t(color.image->format) : 0u, flags, 0});
+            if (passProfileFrames == 299 && current->passRecords.size() <= 80) {
+                char text[160];
+                std::snprintf(text, sizeof text, "%zu:%ux%u f%u x%x c%p d%p prev=%s:%u\n", current->passRecords.size(),
+                              extent.width, extent.height, color.image ? uint32_t(color.image->format) : 0u, flags,
+                              (void *)color.image.get(), (void *)depth.image.get(), lastCloser, lastCloserLine);
+                passSequence += text;
+            }
             vkCmdWriteTimestamp(current->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, current->passStamps,
                                 uint32_t(current->passRecords.size() - 1) * 2);
             pass.profiled = true;
@@ -1844,6 +1851,9 @@ struct EnginePreviewVulkan::Impl {
     };
     std::map<std::array<uint32_t, 4>, PassTotal> passTotals;
     uint64_t passProfileFrames = 0;
+    const char *lastCloser = "";
+    unsigned lastCloserLine = 0;
+    std::string passSequence;
     double passProfileFrameMs = 0;
     void collectPassProfile(Frame &f) {
         const auto n = uint32_t(f.passRecords.size());
@@ -1878,13 +1888,21 @@ struct EnginePreviewVulkan::Impl {
                          k[1], k[2], k[3], double(t.count) / passProfileFrames, t.ms / passProfileFrames,
                          t.count ? double(t.draws) / t.count : 0.0);
         }
+        for (size_t start = 0; start < passSequence.size();) {
+            auto end = passSequence.find('\n', start);
+            std::fprintf(stderr, "[PassSeq] %s\n", passSequence.substr(start, end - start).c_str());
+            start = end + 1;
+        }
+        passSequence.clear();
         passTotals.clear();
         passProfileFrames = 0;
         passProfileFrameMs = 0;
     }
-    void endPass() {
+    void endPass(const char *closer = __builtin_FUNCTION(), unsigned line = __builtin_LINE()) {
         if (!pass.open)
             return;
+        lastCloser = closer;
+        lastCloserLine = line;
         if (pass.query)
             vkCmdEndQuery(current->command, current->occlusion, pass.querySlot);
         vk13.CmdEndRendering(current->command);
