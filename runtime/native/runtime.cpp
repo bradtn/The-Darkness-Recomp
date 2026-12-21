@@ -196,7 +196,7 @@ void Memory::stopTimestampLocked() {
         StallProfiler::Scope wait(StallProfiler::Section::Wait, "timestamp-thread-join",
             currentContext ? currentContext->lastFunction : 0,
             currentContext ? uint32_t(currentContext->lr) : 0,
-            reinterpret_cast<uintptr_t>(timestampThread_.native_handle()), "host-timestamp-thread");
+            (uintptr_t)(timestampThread_.native_handle()), "host-timestamp-thread");
         timestampThread_.join();
     }
 }
