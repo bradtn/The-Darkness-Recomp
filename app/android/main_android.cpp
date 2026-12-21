@@ -901,6 +901,44 @@ void handler(int, siginfo_t *, void *) {
     _Unwind_Backtrace(collect, &count);
     frameCount.store(count, std::memory_order_release);
 }
+// Signal one thread and print its stack; false if it did not answer.
+bool printStack(pid_t tid, const char *label) {
+    frameCount.store(-1);
+    if (syscall(SYS_tgkill, getpid(), tid, signalNumber()) != 0) return false;
+    for (int wait = 0; wait < 100 && frameCount.load(std::memory_order_acquire) < 0; ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const int count = frameCount.load(std::memory_order_acquire);
+    std::printf("[HostWatch] %s tid %d stack (%d frames):\n", label, int(tid), count);
+    for (int i = 0; i < count; ++i) {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void *>(frames[i]), &info) && info.dli_fname) {
+            const char *slash = std::strrchr(info.dli_fname, '/');
+            std::printf("[HostWatch]  #%02d %s+0x%zx %s\n", i, slash ? slash + 1 : info.dli_fname,
+                        size_t(frames[i] - uintptr_t(info.dli_fbase)), info.dli_sname ? info.dli_sname : "");
+        } else {
+            std::printf("[HostWatch]  #%02d 0x%zx\n", i, size_t(frames[i]));
+        }
+    }
+    return count >= 0;
+}
+// Waits blocked 15 s or more (each once), with their objects and stack, so a
+// game that stops progressing on a user's device shows what it is waiting on.
+void reportLongWaits() {
+    static int stacksLeft = 48;
+    DarkAndroidLongWait waits[16];
+    const size_t found = DarkAndroidLongWaits(15, waits, 16);
+    for (size_t i = 0; i < found; ++i) {
+        const auto &wait = waits[i];
+        std::printf("[WaitWatch] tid %d blocked %u s%s%s on: %s\n", wait.tid, wait.seconds,
+                    wait.infinite ? " (no timeout)" : "", wait.lostWake ? " LOST WAKE: object is ready" : "",
+                    wait.objects);
+        if (stacksLeft > 0 && (wait.lostWake || wait.infinite)) {
+            --stacksLeft;
+            printStack(wait.tid, "waiting");
+        }
+    }
+    if (found) std::fflush(nullptr);
+}
 void start() {
     hostThread = pid_t(gettid());
     struct sigaction action {};
@@ -914,6 +952,7 @@ void start() {
         bool reported = false;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            reportLongWaits();
             const uint64_t now = beat.load();
             if (now != last) {
                 if (reported) std::printf("[HostWatch] frame loop resumed after %d s\n", stalledSeconds);
@@ -922,22 +961,8 @@ void start() {
             }
             if (++stalledSeconds < 3 || reported) continue;
             reported = true;
-            frameCount.store(-1);
-            if (syscall(SYS_tgkill, getpid(), hostThread.load(), signalNumber()) != 0) continue;
-            for (int wait = 0; wait < 100 && frameCount.load(std::memory_order_acquire) < 0; ++wait)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            const int count = frameCount.load(std::memory_order_acquire);
-            std::printf("[HostWatch] frame loop stalled %d s; stack (%d frames):\n", stalledSeconds, count);
-            for (int i = 0; i < count; ++i) {
-                Dl_info info{};
-                if (dladdr(reinterpret_cast<void *>(frames[i]), &info) && info.dli_fname) {
-                    const char *slash = std::strrchr(info.dli_fname, '/');
-                    std::printf("[HostWatch]  #%02d %s+0x%zx %s\n", i, slash ? slash + 1 : info.dli_fname,
-                                size_t(frames[i] - uintptr_t(info.dli_fbase)), info.dli_sname ? info.dli_sname : "");
-                } else {
-                    std::printf("[HostWatch]  #%02d 0x%zx\n", i, size_t(frames[i]));
-                }
-            }
+            std::printf("[HostWatch] frame loop stalled %d s\n", stalledSeconds);
+            printStack(hostThread.load(), "host loop");
             std::fflush(nullptr);
         }
     }).detach();

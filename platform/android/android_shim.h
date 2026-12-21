@@ -38,4 +38,12 @@ bool DarkAndroidGetGamepadState(unsigned user, DarkAndroidGamepadState &state);
 void DarkAndroidSetRumbleCallback(void (*callback)(unsigned user, uint16_t low, uint16_t high));
 
 // Logging: logcat tag "DarkRecomp" on Android, stderr elsewhere.
+// Diagnostics: host waits blocked longer than a threshold (native_shim.cpp).
+struct DarkAndroidLongWait {
+    int tid;
+    unsigned seconds;
+    bool infinite, lostWake;
+    char objects[400];
+};
+size_t DarkAndroidLongWaits(unsigned seconds, DarkAndroidLongWait *out, size_t capacity);
 void DarkAndroidLog(const char *format, ...) __attribute__((format(printf, 1, 2)));

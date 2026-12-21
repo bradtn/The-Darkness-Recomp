@@ -250,7 +250,12 @@ std::condition_variable resourceChanged;
 // for (and on its own thread for APCs). Guarded by resourceMutex.
 struct Waiter {
     std::condition_variable cv;
+    pid_t tid = 0;
+    Clock::time_point since{};
+    bool infinite = false, reported = false;
+    const void *objects = nullptr; // std::vector<std::shared_ptr<Resource>>
 };
+std::vector<Waiter *> blockedWaiters; // Guarded by resourceMutex; for DarkAndroidLongWaits.
 struct Resource {
     enum class Kind { Event, Semaphore, Mutex, Thread, File, Timer } kind = Kind::Event;
     bool manual = false, signaled = false, complete = false, started = false, signalSuspended = false;
@@ -708,6 +713,9 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *objects, BOOL all, DWO
             for (auto &r : objects)
                 drop(*r);
             drop(own);
+            if (auto it = std::find(blockedWaiters.begin(), blockedWaiters.end(), &waiter);
+                it != blockedWaiters.end())
+                blockedWaiters.erase(it);
             registered = false;
         }
         ~Registration() { remove(); }
@@ -751,6 +759,11 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *objects, BOOL all, DWO
             for (auto &r : rs)
                 r->waiters.push_back(&waiter);
             own->waiters.push_back(&waiter);
+            waiter.tid = pid_t(GetCurrentThreadId());
+            waiter.since = Clock::now();
+            waiter.infinite = deadline == Clock::time_point::max();
+            waiter.objects = &rs;
+            blockedWaiters.push_back(&waiter);
             registered = true;
         }
         if (until == Clock::time_point::max())
@@ -2627,4 +2640,40 @@ DWORD XInputSetState(DWORD user, XINPUT_VIBRATION *vibration) {
     if (!vibration->wLeftMotorSpeed && !vibration->wRightMotorSpeed)
         return 0;
     return ERROR_NOT_SUPPORTED;
+}
+
+// Waits blocked longer than `seconds`, each reported once: thread id plus the
+// state of every object it waits on. A wait whose object is already signalled
+// means a wake-up was lost.
+size_t DarkAndroidLongWaits(unsigned seconds, DarkAndroidLongWait *out, size_t capacity) {
+    std::lock_guard lock(resourceMutex);
+    const auto now = Clock::now();
+    size_t found = 0;
+    for (auto *waiter : blockedWaiters) {
+        if (found >= capacity)
+            break;
+        if (waiter->reported || now - waiter->since < std::chrono::seconds(seconds))
+            continue;
+        waiter->reported = true;
+        auto &entry = out[found++];
+        entry.tid = waiter->tid;
+        entry.seconds = unsigned(std::chrono::duration_cast<std::chrono::seconds>(now - waiter->since).count());
+        entry.infinite = waiter->infinite;
+        entry.lostWake = false;
+        std::string text;
+        static const char *kinds[] = {"event", "semaphore", "mutex", "thread", "file", "timer"};
+        for (auto &r : *static_cast<const std::vector<std::shared_ptr<Resource>> *>(waiter->objects)) {
+            char item[96];
+            std::snprintf(item, sizeof item, "%s%s(sig=%d count=%lld owner=%u done=%d)", text.empty() ? "" : " ",
+                          kinds[int(r->kind)], int(r->signaled), (long long)r->count, r->owner, int(r->complete));
+            text += item;
+            const bool timerDue = r->kind == Resource::Kind::Timer && now >= r->due;
+            if (r->signaled || timerDue || (r->kind == Resource::Kind::Semaphore && r->count) ||
+                (r->kind == Resource::Kind::Thread && r->complete) ||
+                (r->kind == Resource::Kind::Mutex && !r->owner && r->fd < 0))
+                entry.lostWake = true;
+        }
+        std::snprintf(entry.objects, sizeof entry.objects, "%s", text.c_str());
+    }
+    return found;
 }
