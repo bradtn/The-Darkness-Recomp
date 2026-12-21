@@ -174,6 +174,13 @@ KEYBOARD_SECONDARY = tuple({"CROUCH": "C", "ZOOM": "MMB", "FIRE RIGHT WEAPON": "
                             "NEXT DIALOGUE": "WHEEL DN"}.get(action, "UNBOUND") for action in KEYBOARD_ACTIONS)
 
 
+CONTROLLER_MENU = "darkrecomp_controller"
+# Title button order matches runtime/native/controller_layout.h PadButton.
+PAD_ACTIONS = (("USE", "A"), ("RELOAD", "B"), ("DARKLING", "X"), ("JUMP", "Y"),
+               ("MANIFEST", "LB"), ("POWER", "RB"), ("FIRE LEFT", "LT"), ("FIRE RIGHT", "RT"),
+               ("CROUCH", "LS"), ("ZOOM", "RS"), ("JOURNAL", "BACK"), ("PAUSE", "START"))
+
+
 def localized_text(text, region, translations):
     """Translate generated TEXT only, retaining byte-based glyph/cell sizing."""
     if translations is None:
@@ -336,6 +343,8 @@ def add_pc_menu_actions(r, translations=None):
     # and keyboard navigation intact, then add an independent mouse multiplier
     # using the same native value button and sizing as the PC video settings.
     children.extend([
+        # Row 16 is free between the retail options and the PC rows below.
+        window("CubeButton", "sc, CONTROLLER BUTTONS", "0,16,20,1", f"cg_submenu('{CONTROLLER_MENU}')"),
         window("CubeText", "sc, MOUSE SENSITIVITY", "1,17,10,1"),
         window("CubeButton", "sc, < " + "1.0X".center(12) + " >", "11,17,8,1",
                "darkrecomp.mouse_sensitivity", always_paint=True),
@@ -392,6 +401,31 @@ def add_pc_menu_actions(r, translations=None):
             window("CubeButton", "sc, SAVE", "8,16,5,1", "darkrecomp.keyboard.save", always_paint=True),
             window("CubeButton", "sc, CANCEL", "13,16,6,1", "darkrecomp.keyboard.cancel")])
         r.roots.append(r.make("WINDOW", f"darkrecomp_keyboard_{page + 1}", children))
+    # Controller buttons: remap the title's buttons and choose the printed
+    # labels (runtime/native/controller_layout.cpp owns every live value).
+    children = [r.make("CLASSNAME", "CubeMenu"),
+        r.make("ID", "DARKRECOMP_CONTROLLER"),
+        r.make("ACCELLERATOR_1", "gui_cancel,,cg_prevmenu()"),
+        r.make("ACCELLERATOR_2", "gui_back,,cg_prevmenu()"),
+        r.make("DEFAULTLOOKUP", ""), r.make("RGN", "0,0,640,480"),
+        r.make("STYLE", "HIDDENFOCUS"),
+        window("CubeText", "nc, CONTROLLER BUTTONS", "0,3,20,2"),
+        window("CubeText", "sc, BUTTON LABELS", "1,5,8,1"),
+        window("CubeButton", "sc, < " + "AUTO (XBOX)".center(12) + " >", "10,5,9,1", "darkrecomp.pad.labels",
+               always_paint=True)]
+    for index, (name, default) in enumerate(PAD_ACTIONS):
+        column, row = divmod(index, 6)
+        x, y = (1, 11)[column], 7 + row
+        children.append(window("CubeText", "sc, " + name, f"{x},{y},5,1"))
+        children.append(window("CubeButton", "sc, [" + default.center(8) + "]", f"{x + 5},{y},4,1",
+                               f"darkrecomp.pad.bind.{index}", always_paint=True))
+    children.extend([
+        window("CubeText", "sc, " + "CONFIRM A ROW, THEN PRESS YOUR BUTTON.".center(40), "0,14,20,1",
+               identifier="DARKRECOMP_PAD_STATUS", always_paint=True),
+        window("CubeButton", "sc, DEFAULTS", "1,16,7,1", "darkrecomp.pad.defaults"),
+        window("CubeButton", "sc, SAVE", "8,16,5,1", "darkrecomp.pad.save", always_paint=True),
+        window("CubeButton", "sc, CANCEL", "13,16,6,1", "darkrecomp.pad.cancel")])
+    r.roots.append(r.make("WINDOW", CONTROLLER_MENU, children))
     # Preserve the parallel root lookup table, including descriptor roots.
     h = 5381
     for c in b"window":

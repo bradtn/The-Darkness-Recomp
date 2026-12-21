@@ -85,7 +85,8 @@ target_sources(DarkRuntime PRIVATE runtime/native/application_poll.cpp)
 
 target_sources(DarkRuntime PRIVATE runtime/native/movement.cpp runtime/native/movement_settings.cpp)
 target_sources(DarkRuntime PRIVATE runtime/native/menu_pointer.cpp runtime/native/keyboard_bindings.cpp)
-target_sources(DarkRuntime PRIVATE runtime/native/keyboard_menu.cpp runtime/native/keyboard_menu_guest.cpp)
+target_sources(DarkRuntime PRIVATE runtime/native/keyboard_menu.cpp runtime/native/keyboard_menu_guest.cpp
+    runtime/native/controller_layout.cpp)
 target_sources(DarkRuntime PRIVATE runtime/native/developer_tools.cpp
     runtime/native/developer_player.cpp runtime/native/developer_missions.cpp
     runtime/native/developer_invincibility.cpp runtime/native/developer_player_lookup.cpp

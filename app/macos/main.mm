@@ -16,6 +16,7 @@
 #include "runtime/native/keyboard_menu.h"
 #include "runtime/native/menu_pointer.h"
 #include "runtime/native/movement_settings.h"
+#include "runtime/native/controller_layout.h"
 #include "runtime/native/storage.h"
 #include "runtime/native/video_settings_menu.h"
 #include "renderer/engine/render_trace.h"
@@ -790,6 +791,7 @@ int main(int argc, char **argv) {
             setFieldOfViewSetting(loadFieldOfView(paths.settings));
             setDrawDistanceSetting(loadDrawDistance(paths.settings));
             setMovementStyle(loadMovementStyle(paths.settings));
+            setControllerSettingsPath(paths.settings);
             auto graphics = loadGraphicsSettings(paths.settings);
             graphics.frameRateLimit = options.fps;
             graphics.renderHeight = options.renderHeight;

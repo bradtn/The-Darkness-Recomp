@@ -1,6 +1,7 @@
 #include "keyboard_menu_guest.h"
 #include "keyboard_menu.h"
 #include "input.h"
+#include "controller_layout.h"
 #include "runtime.h"
 #include "ppc_recomp_shared.h"
 #include <cstring>
@@ -63,6 +64,22 @@ void updateKeyboardMenuGuest(PPCContext& ctx, uint8_t* base, uint32_t frontend) 
     const bool keyboardPage = liveRoot && (name == "darkrecomp_keyboard_1" || name == "darkrecomp_keyboard_2" ||
                               name == "darkrecomp_keyboard_3" || name == "darkrecomp_keyboard_4" ||
                               name == "darkrecomp_keyboard_5");
+    // Controller buttons page: staged edits live while it is the current page.
+    static uint32_t controllerFrontend = 0;
+    if (liveRoot && name == kControllerMenuName) {
+        if (!controllerFrontend || controllerFrontend == frontend) {
+            if (!controllerFrontend) beginControllerMenu();
+            controllerFrontend = frontend;
+            if (takeControllerMenuCloseRequest()) {
+                auto call = ctx;
+                call.r3.u64 = frontend;
+                sub_8237DD38(call, base);
+            }
+        }
+    } else if (controllerFrontend == frontend) {
+        endControllerMenu();
+        controllerFrontend = 0;
+    }
     if (keyboardPage) {
         if (enteredKeyboardPage && keyboardFrontend != frontend) return;
         keyboardFrontend = frontend;

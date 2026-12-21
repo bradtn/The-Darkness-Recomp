@@ -33,6 +33,21 @@ inline void setBindingLabels(BindingLabels menu, BindingLabels gameplay) {
 inline void setBindingLabels(BindingLabels labels) {
     setBindingLabels(labels, labels);
 }
+// Controller prompt glyph specs, indexed like Prompts::Button A..Back (12).
+// Set by the controller layout: "xbox:A", "nin:B", "ps:0".."ps:3" (positional
+// face shapes) or "key:<label>". All empty keeps the original controller art.
+using PadGlyphs = std::array<std::string, 12>;
+inline std::shared_ptr<const PadGlyphs>& padGlyphStore() {
+    static std::shared_ptr<const PadGlyphs> glyphs{std::make_shared<const PadGlyphs>()};
+    return glyphs;
+}
+inline void setPadGlyphs(PadGlyphs glyphs) {
+    std::atomic_store_explicit(&padGlyphStore(), std::make_shared<const PadGlyphs>(std::move(glyphs)),
+                               std::memory_order_release);
+}
+inline std::shared_ptr<const PadGlyphs> padGlyphs() {
+    return std::atomic_load_explicit(&padGlyphStore(), std::memory_order_acquire);
+}
 inline std::shared_ptr<const BindingLabels> bindingLabels(bool gameplay = false) {
     auto snapshot = std::atomic_load_explicit(&bindingLabelStore(),std::memory_order_acquire);
     const auto* selected = gameplay ? &snapshot->gameplay : &snapshot->menu;

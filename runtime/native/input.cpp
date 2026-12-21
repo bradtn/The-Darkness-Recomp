@@ -1,4 +1,5 @@
 #include "input.h"
+#include "controller_layout.h"
 #include "dualsense_controller.h"
 #include "keyboard_menu.h"
 #include "movement_settings.h"
@@ -1025,6 +1026,12 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
         if (!settingsOpen_ && !capturingKey && (!window_ || focused_) && neutral &&
             physicalGeneration >= controllerFreshAfter_[hostUser]) waitForControllerRelease_[hostUser] = false;
         state.Gamepad = {};
+    }
+    // Controller layout: a "press a button" capture in the Controller buttons
+    // page owns the pad; otherwise remap physical buttons to the title's.
+    if (status == ERROR_SUCCESS) {
+        if (controllerMenuCapture(state.Gamepad)) state.Gamepad = {};
+        else state.Gamepad = applyControllerLayout(state.Gamepad);
     }
     // Classify the raw physical pad before keyboard merge: merged guest bits
     // must never read back as controller activity (virtual keyboard safety).

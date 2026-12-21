@@ -60,7 +60,7 @@ add_library(DarkRuntime STATIC
     runtime/native/developer_combat.cpp runtime/native/dualsense_controller.cpp
     runtime/native/graphics_settings.cpp runtime/native/video_settings_menu.cpp
     runtime/native/mouse_look.cpp runtime/native/menu_pointer.cpp runtime/native/keyboard_bindings.cpp
-    runtime/native/keyboard_menu.cpp runtime/native/keyboard_menu_guest.cpp
+    runtime/native/keyboard_menu.cpp runtime/native/keyboard_menu_guest.cpp runtime/native/controller_layout.cpp
     runtime/native/developer_tools.cpp runtime/native/developer_player.cpp
     runtime/native/developer_missions.cpp runtime/native/developer_invincibility.cpp
     runtime/native/developer_player_lookup.cpp runtime/native/developer_update.cpp

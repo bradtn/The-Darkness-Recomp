@@ -17,6 +17,7 @@
 #include "mouse_settings.h"
 #include "runtime/native/keyboard_menu.h"
 #include "runtime/native/movement_settings.h"
+#include "runtime/native/controller_layout.h"
 #include "display_options.h"
 #include "display_window.h"
 #include "display_settings.h"
@@ -363,6 +364,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto& settingsPath = dataPaths.settings;
         initializeGameLanguageSetting(loadGameLanguage(settingsPath));
         setMovementStyle(loadMovementStyle(settingsPath));
+        setControllerSettingsPath(settingsPath);
         if (overrideLanguage) overrideGameLanguageForRun(commandLineLanguage);
         setFieldOfViewSetting(overrideFov ? commandLineFov : DarkRecomp::loadFieldOfView(settingsPath));
         setDrawDistanceSetting(overrideDrawDistance ? commandLineDrawDistance : DarkRecomp::loadDrawDistance(settingsPath));

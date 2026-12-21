@@ -7,6 +7,7 @@
 #include "keyboard_menu.h"
 #include "keyboard_menu_guest.h"
 #include "input.h"
+#include "controller_layout.h"
 #include "movement_settings.h"
 #include "runtime.h"
 #include "ppc_recomp_shared.h"
@@ -235,6 +236,7 @@ void refreshLabel(PPCContext& ctx, uint8_t* base, uint32_t button) {
         return;
     }
     auto text = DarkRecomp::Native::keyboardMenuLabel(action);
+    if (text.empty()) text = DarkRecomp::Native::controllerMenuLabel(action);
     if (text.empty()) text = DarkRecomp::Native::videoSettingLabel(action);
     replaceLabel(ctx, base, button, text);
 }
@@ -288,7 +290,9 @@ PPC_FUNC(sub_8239A4E8) {
         if (identifier == "DARKRECOMP_FOV_CAPTION") {
             auto caption = DarkRecomp::Native::nativeMenuSliderCaption("darkrecomp.fov");
             replaceLabel(ctx, base, window, "sc, " + caption);
-        } else if (identifier == "DARKRECOMP_KEYBOARD_STATUS")
+        } else if (identifier == "DARKRECOMP_PAD_STATUS")
+            replaceLabel(ctx, base, window, DarkRecomp::Native::controllerMenuLabel("darkrecomp.pad.status"));
+        else if (identifier == "DARKRECOMP_KEYBOARD_STATUS")
             replaceLabel(ctx, base, window,
                 DarkRecomp::Native::keyboardMenuLabel("darkrecomp.keyboard.status"));
         else if (identifier == "DARKRECOMP_SUBTITLE_SIZE" || identifier == "DARKRECOMP_SUBTITLE_HELP") {
@@ -306,6 +310,7 @@ PPC_FUNC(sub_823981D8) {
     DarkRecomp::Native::StallProfiler::Scope stallProfile(DarkRecomp::Native::StallProfiler::Section::Guest, __func__, 0x823981D8u, uint32_t(ctx.lr));
     const auto action = actionForButton(base, ctx.r3.u32);
     if (DarkRecomp::Native::activateKeyboardMenu(ctx, base, ctx.r3.u32, action) ||
+        DarkRecomp::Native::controllerMenuAction(action) ||
         DarkRecomp::Native::activateNativeMenuAction(action) || DarkRecomp::Native::changeVideoSetting(action, 1)) {
         ctx.r3.u64 = 1;
         return;
@@ -322,6 +327,7 @@ PPC_FUNC(sub_8239ECD8) {
         if (!(key & 0x8000) && ((key & 511) == 226 || (key & 511) == 227)) {
             const auto action = actionForButton(base, button);
             if (action == "darkrecomp.keybindings" || action == "darkrecomp.exit" ||
+                DarkRecomp::Native::changeControllerSetting(action, (key & 511) == 226 ? -1 : 1) ||
                 DarkRecomp::Native::changeVideoSetting(action, (key & 511) == 226 ? -1 : 1)) {
                 ctx.r3.u64 = 1;
                 return;

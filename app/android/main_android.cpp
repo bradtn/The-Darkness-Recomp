@@ -18,6 +18,7 @@
 #include "runtime/native/language_settings.h"
 #include "runtime/native/menu_pointer.h"
 #include "runtime/native/movement_settings.h"
+#include "runtime/native/controller_layout.h"
 #include "runtime/native/storage.h"
 #include "runtime/native/user_data_paths.h"
 #include "runtime/native/video_settings_menu.h"
@@ -117,6 +118,8 @@ struct UiState {
     std::string error;
     std::set<int32_t> pendingDevices;
     std::map<int32_t, int32_t> vendors; // device id -> USB vendor id
+    struct DeviceInfo { int32_t vendor = 0, product = 0; std::string name; };
+    std::map<int32_t, DeviceInfo> devices; // device id -> identity, for the controller layout
     std::deque<std::pair<std::string, bool>> toasts; // text, long duration
     // Intent extras, read on the UI thread before android_main starts.
     std::string smoke, game, env;
@@ -253,6 +256,32 @@ void applyRumble(JNIEnv *env, jobject activity) {
     env->DeleteLocalRef(vibrator);
 }
 
+// Vendor/product ids and name, which select the pad's saved button layout.
+UiState::DeviceInfo deviceInfo(JNIEnv *env, int32_t deviceId) {
+    UiState::DeviceInfo info;
+    jclass deviceClass = env->FindClass("android/view/InputDevice");
+    if (jniFailed(env, "InputDevice") || !deviceClass) return info;
+    jobject device = env->CallStaticObjectMethod(deviceClass,
+        env->GetStaticMethodID(deviceClass, "getDevice", "(I)Landroid/view/InputDevice;"), jint(deviceId));
+    if (!jniFailed(env, "InputDevice.getDevice") && device) {
+        info.vendor = env->CallIntMethod(device, env->GetMethodID(deviceClass, "getVendorId", "()I"));
+        if (jniFailed(env, "InputDevice.getVendorId")) info.vendor = 0;
+        info.product = env->CallIntMethod(device, env->GetMethodID(deviceClass, "getProductId", "()I"));
+        if (jniFailed(env, "InputDevice.getProductId")) info.product = 0;
+        auto name = jstring(env->CallObjectMethod(device, env->GetMethodID(deviceClass, "getName", "()Ljava/lang/String;")));
+        if (!jniFailed(env, "InputDevice.getName") && name) {
+            if (const char *chars = env->GetStringUTFChars(name, nullptr)) {
+                info.name = chars;
+                env->ReleaseStringUTFChars(name, chars);
+            }
+            env->DeleteLocalRef(name);
+        }
+        env->DeleteLocalRef(device);
+    }
+    env->DeleteLocalRef(deviceClass);
+    return info;
+}
+
 int32_t vendorId(JNIEnv *env, int32_t deviceId) {
     jclass deviceClass = env->FindClass("android/view/InputDevice");
     if (jniFailed(env, "InputDevice") || !deviceClass) return 0;
@@ -335,9 +364,10 @@ int uiCallback(int fd, int, void *) {
                 pending.swap(ui.pendingDevices);
             }
             for (const int32_t id : pending) {
-                const int32_t vendor = vendorId(env, id);
+                auto info = deviceInfo(env, id);
                 std::lock_guard lock(ui.mutex);
-                ui.vendors[id] = vendor;
+                ui.vendors[id] = info.vendor;
+                ui.devices[id] = std::move(info);
             }
             break;
         }
@@ -398,18 +428,21 @@ void noteDevice(int32_t device) {
     pad.connected = true;
     if (device == pad.lastDevice) return;
     pad.lastDevice = device;
-    std::optional<int32_t> vendor;
+    std::optional<UiState::DeviceInfo> info;
     {
         std::lock_guard lock(ui.mutex);
-        if (auto found = ui.vendors.find(device); found != ui.vendors.end())
-            vendor = found->second;
+        if (auto found = ui.devices.find(device); found != ui.devices.end())
+            info = found->second;
         else
             ui.pendingDevices.insert(device);
     }
-    if (vendor)
-        pad.playStation = *vendor == 0x054c;
-    else
+    if (info) {
+        pad.playStation = info->vendor == 0x054c;
+        setActiveController(uint32_t(info->vendor), uint32_t(info->product), info->name);
+    } else {
+        pad.lastDevice = -1; // Identify it on the next event, once the UI thread has looked it up.
         postUi(UiDevices);
+    }
 }
 
 bool gamepadSource(int32_t source) {
@@ -791,7 +824,10 @@ extern "C" __attribute__((visibility("default"))) void DarkActivity_onCreate(ANa
         ui.smoke = intentExtra(env, activity->clazz, "smoke");
         ui.game = intentExtra(env, activity->clazz, "game");
         ui.env = intentExtra(env, activity->clazz, "env");
-        for (const int32_t id : attachedGamepads(env)) ui.vendors[id] = vendorId(env, id);
+        for (const int32_t id : attachedGamepads(env)) {
+            ui.devices[id] = deviceInfo(env, id);
+            ui.vendors[id] = ui.devices[id].vendor;
+        }
     }
     ANativeActivity_setWindowFlags(activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
     applyImmersive(env, activity->clazz);
@@ -813,10 +849,11 @@ void android_main(android_app *app) {
         smoke = ui.smoke;
         envExtra = ui.env;
         // Startup controllers: report one as connected before any input.
-        for (const auto &[id, vendor] : ui.vendors) {
+        for (const auto &[id, info] : ui.devices) {
             pad.connected = true;
             pad.lastDevice = id;
-            pad.playStation = pad.playStation || vendor == 0x054c;
+            pad.playStation = pad.playStation || info.vendor == 0x054c;
+            setActiveController(uint32_t(info.vendor), uint32_t(info.product), info.name);
         }
     }
     publishGamepad();
@@ -909,6 +946,7 @@ void android_main(android_app *app) {
         setFieldOfViewSetting(loadFieldOfView(paths->settings));
         setDrawDistanceSetting(loadDrawDistance(paths->settings));
         setMovementStyle(loadMovementStyle(paths->settings));
+        setControllerSettingsPath(paths->settings);
         graphics.renderHeight = renderSize.height;
         setGraphicsSettings(graphics);
         initializeVideoSettingsMenu();

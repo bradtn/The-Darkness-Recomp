@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -223,8 +224,56 @@ inline ColorImage makePlayStationIcon(Button button) {
     }
     return image;
 }
+// Code-drawn round face button for remapped controller prompts: a filled
+// disc in the pad family's colour with its letter (no console artwork).
+inline ColorImage makeFaceButtonIcon(char letter, bool xboxColours) {
+    ColorImage image;
+    image.width = image.height = 64;
+    image.pixels.assign(64 * 64 * 4, 0);
+    uint8_t fill[3] = {52, 52, 56};
+    if (xboxColours) {
+        switch (letter) {
+        case 'A': fill[0] = 96; fill[1] = 176; fill[2] = 64; break;
+        case 'B': fill[0] = 214; fill[1] = 60; fill[2] = 56; break;
+        case 'X': fill[0] = 56; fill[1] = 120; fill[2] = 220; break;
+        case 'Y': fill[0] = 232; fill[1] = 184; fill[2] = 40; break;
+        default: break;
+        }
+    }
+    // 5x7 bitmap letters A, B, X, Y.
+    static constexpr uint8_t glyphA[7] = {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11};
+    static constexpr uint8_t glyphB[7] = {0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e};
+    static constexpr uint8_t glyphX[7] = {0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11};
+    static constexpr uint8_t glyphY[7] = {0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04};
+    const uint8_t* glyph = letter == 'A' ? glyphA : letter == 'B' ? glyphB : letter == 'X' ? glyphX : glyphY;
+    constexpr int cell = 4, gx = 32 - 5 * cell / 2, gy = 32 - 7 * cell / 2;
+    for (unsigned y = 0; y < 64; ++y)
+        for (unsigned x = 0; x < 64; ++x) {
+            const float dx = float(x) + .5f - 32, dy = float(y) + .5f - 32, r = std::sqrt(dx * dx + dy * dy);
+            const float disc = std::clamp(28.5f - r, 0.f, 1.f);
+            if (disc <= 0) continue;
+            const int cx = (int(x) - gx) / cell, cy = (int(y) - gy) / cell;
+            const bool ink = int(x) >= gx && int(y) >= gy && cx < 5 && cy < 7 && (glyph[cy] >> (4 - cx) & 1);
+            const float rim = std::clamp(2.f - std::abs(r - 27.f), 0.f, 1.f);
+            auto* pixel = image.pixels.data() + (size_t(y) * 64 + x) * 4;
+            for (unsigned c = 0; c < 3; ++c)
+                pixel[c] = ink ? 250 : uint8_t(fill[c] + (255 - fill[c]) * rim * .35f);
+            pixel[3] = uint8_t(255 * disc);
+        }
+    return image;
+}
 inline std::shared_ptr<const ColorImage> iconFor(Button button, Context context, const char* configuredLabel = nullptr,
                                                Source source = Source::KeyboardMouse) {
+    if (configuredLabel && source != Source::KeyboardMouse) {
+        const std::string_view spec(configuredLabel);
+        ColorImage image;
+        if (spec.starts_with("xbox:") && spec.size() == 6) image = makeFaceButtonIcon(spec[5], true);
+        else if (spec.starts_with("nin:") && spec.size() == 5) image = makeFaceButtonIcon(spec[4], false);
+        else if (spec.starts_with("ps:") && spec.size() == 4 && spec[3] >= '0' && spec[3] <= '3')
+            image = makePlayStationIcon(Button(spec[3] - '0'));
+        else if (spec.starts_with("key:")) image = makeKeycap(std::string(spec.substr(4)).c_str());
+        return image.valid() ? std::make_shared<const ColorImage>(std::move(image)) : nullptr;
+    }
     if(source==Source::PlayStation) {
         auto image=makePlayStationIcon(button);
         return image.valid()?std::make_shared<const ColorImage>(std::move(image)):nullptr;
@@ -405,19 +454,26 @@ inline std::shared_ptr<const ColorImage> replacementForUv(uint32_t textureId,
         const std::shared_ptr<const ColorImage>& image, Source source, Context context,
         float u0, float v0, float u1, float v1) {
     (void)textureId;
-    if ((source != Source::KeyboardMouse && source != Source::PlayStation) || !image || !image->valid() || image->faces != 1) return nullptr;
+    if (!image || !image->valid() || image->faces != 1) return nullptr;
     const Button button = buttonFromOriginByte(image->promptOrigin);
     if (button == Button::Unknown) return nullptr;
-    if(source==Source::PlayStation && button>Button::Back)return nullptr;
+    // A remapped or non-Xbox controller layout supplies its own glyphs.
+    std::string padGlyph;
+    if (source != Source::KeyboardMouse && size_t(button) < PadGlyphs{}.size())
+        padGlyph = (*padGlyphs())[size_t(button)];
+    if (padGlyph.empty() && source == Source::Controller) return nullptr;
+    if(source==Source::PlayStation && padGlyph.empty() && button>Button::Back)return nullptr;
     const TileRect tile = promptTileRect(u0, v0, u1, v1, image->width, image->height);
     if (!tile.valid) return nullptr;
     const bool full = promptFullBleed(u0, v0, u1, v1);
     auto& registry = Registry::instance();
     std::lock_guard lock(registry.mutex);
-    const IconKey key = Registry::iconKey(button, context, image->width, image->height, tile, source);
+    IconKey key = Registry::iconKey(button, context, image->width, image->height, tile, source);
+    if (!padGlyph.empty()) key.label = padGlyph;
     if (auto it = registry.icons.find(key); it != registry.icons.end()) return it->second;
     if (registry.icons.size() >= 128) registry.icons.clear();
-    auto icon = std::make_shared<const ColorImage>(composePromptIcon(*image, button, context, tile, key.label.c_str(), source));
+    auto icon = std::make_shared<const ColorImage>(composePromptIcon(*image, button, context, tile,
+        padGlyph.empty() && source != Source::KeyboardMouse ? nullptr : key.label.c_str(), source));
     if (!icon || !icon->valid()) return nullptr;
     registry.icons[key] = icon;
     if (!full) {
