@@ -82,6 +82,14 @@ class EnginePreviewVulkan {
     // Compile every native material wrapper and the original vertex
     // permutations on this GPU. Returns the number of compiled programs.
     static uint32_t validateShaders();
+    // Disk caches for HLSL->SPIR-V translations and the driver's pipeline
+    // cache. Set before constructing a renderer; empty disables them.
+    static void setCacheDirectory(const std::filesystem::path &directory);
+    // Translate every world program and compile representative pipelines so
+    // play does not stall on first use; near-instant once the caches are warm.
+    void warmShaders();
+    // Write the driver's pipeline cache if anything new was compiled.
+    void savePipelineCache();
     // Diagnostics: build a world pipeline from every vs-*.spv (optionally with
     // the fs-*.spv of the same suffix) in a directory and log PASS/FAIL per file.
     static void testSpirvDirectory(const char *directory);

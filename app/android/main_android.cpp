@@ -660,6 +660,8 @@ void onCommand(android_app *app, int32_t command) {
         break;
     case APP_CMD_PAUSE:
         state.resumed = false;
+        // Android may kill a paused app without warning: keep compiled shaders.
+        if (state.renderer) state.renderer->savePipelineCache();
         break;
     case APP_CMD_DESTROY:
         shutdown(0);
@@ -833,6 +835,11 @@ void android_main(android_app *app) {
         const auto renderSize = renderSizeForDisplay(output, smokeMode ? 720 : graphics.renderHeight);
         if (!renderSize.width) throw std::runtime_error("The window has no usable size.");
         const uint32_t resolutionScale = nativeResolutionScale(renderSize);
+        if (!smokeMode) {
+            std::error_code ec;
+            fs::create_directories(internal / "shader_cache", ec);
+            EnginePreviewVulkan::setCacheDirectory(internal / "shader_cache");
+        }
         state.renderer = std::make_unique<EnginePreviewVulkan>(
             app->window, renderSize.width, renderSize.height, resolutionScale, std::function<void()>{},
             (smokeMode || envFlagSet("DARK_DISPLAY_8BIT")) ? MetalDisplayPrecision::Compatibility8
@@ -841,6 +848,10 @@ void android_main(android_app *app) {
         std::printf("[Display] window=%ux%u render=%ux%u scale=%u\n", windowWidth, windowHeight, renderSize.width,
                     renderSize.height, resolutionScale);
         if (smokeMode) runSmoke(smoke == "shaders");
+        // First launch on a GPU/driver: translate every shader and compile the
+        // driver programs up front (several seconds, once). Later launches load
+        // both from the shader cache.
+        if (!envFlagSet("DARK_SKIP_SHADER_WARMUP")) renderer.warmShaders();
 
         initializeGameLanguageSetting(loadGameLanguage(paths->settings));
         setFieldOfViewSetting(loadFieldOfView(paths->settings));
@@ -973,6 +984,7 @@ void android_main(android_app *app) {
                             unsigned(renderer.worldPresented()));
                 renderer.printPerformance();
                 printPreviewCounters();
+                renderer.savePipelineCache();
                 std::fflush(nullptr);
                 nextReport = now + std::chrono::seconds(5);
             }

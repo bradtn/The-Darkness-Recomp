@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -45,6 +46,164 @@ void check(VkResult result, const char *operation) {
     if (result != VK_SUCCESS)
         throw failure(operation, result);
 }
+#ifndef DARK_SHADER_TRANSLATOR_HASH
+#define DARK_SHADER_TRANSLATOR_HASH "unversioned"
+#endif
+std::filesystem::path &cacheDirectory() {
+    static std::filesystem::path directory;
+    return directory;
+}
+uint64_t fnv1a(uint64_t hash, const void *data, size_t size) {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < size; ++i)
+        hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    return hash;
+}
+// HLSL -> SPIR-V results keyed by translator build and full source text. The
+// translation is identical on every device; only the driver compile is not.
+// Append-only record file; a torn tail from a killed process is cut off.
+class TranslationCache {
+  public:
+    void open(const std::filesystem::path &file) {
+        std::lock_guard lock(mutex);
+        path = file;
+        entries.clear();
+        std::vector<char> bytes;
+        if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            bytes.resize(size_t(std::max(0L, std::ftell(f))));
+            std::fseek(f, 0, SEEK_SET);
+            if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size())
+                bytes.clear();
+            std::fclose(f);
+        }
+        const std::string header = headerBytes();
+        size_t good = 0;
+        if (bytes.size() >= header.size() && std::equal(header.begin(), header.end(), bytes.begin())) {
+            good = header.size();
+            while (good < bytes.size()) {
+                Reader reader{bytes.data() + good, bytes.size() - good};
+                uint64_t key = 0;
+                uint32_t length = 0;
+                if (!reader.get(key) || !reader.get(length) || reader.remaining() < length)
+                    break;
+                Reader record{reader.data + reader.offset, length};
+                Vulkan::TranslatedShader shader;
+                if (!decode(record, shader))
+                    break;
+                entries.emplace(key, std::move(shader));
+                good += reader.offset + length;
+            }
+        }
+        writable = true;
+        std::error_code error;
+        if (!good) {
+            if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(header.data(), 1, header.size(), f);
+                std::fclose(f);
+            } else {
+                writable = false;
+            }
+        } else if (good != bytes.size()) {
+            std::filesystem::resize_file(path, good, error);
+        }
+        std::fprintf(stderr, "[VulkanCache] translations loaded=%zu file=%s\n", entries.size(), path.c_str());
+    }
+    bool find(uint64_t key, Vulkan::TranslatedShader &out) const {
+        std::lock_guard lock(mutex);
+        const auto it = entries.find(key);
+        if (it == entries.end())
+            return false;
+        out = it->second;
+        return true;
+    }
+    void store(uint64_t key, const Vulkan::TranslatedShader &shader) {
+        std::lock_guard lock(mutex);
+        if (!writable || entries.count(key))
+            return;
+        std::string payload;
+        encode(payload, shader);
+        std::string record;
+        put(record, key);
+        put(record, uint32_t(payload.size()));
+        record += payload;
+        if (std::FILE *f = std::fopen(path.c_str(), "ab")) {
+            std::fwrite(record.data(), 1, record.size(), f);
+            std::fclose(f);
+        }
+        entries.emplace(key, shader);
+    }
+
+  private:
+    struct Reader {
+        const char *data;
+        size_t size, offset = 0;
+        size_t remaining() const { return size - offset; }
+        template <typename T> bool get(T &value) {
+            if (remaining() < sizeof(T))
+                return false;
+            std::memcpy(&value, data + offset, sizeof(T));
+            offset += sizeof(T);
+            return true;
+        }
+        bool get(std::string &value) {
+            uint32_t length = 0;
+            if (!get(length) || remaining() < length)
+                return false;
+            value.assign(data + offset, length);
+            offset += length;
+            return true;
+        }
+    };
+    template <typename T> static void put(std::string &out, const T &value) {
+        out.append(reinterpret_cast<const char *>(&value), sizeof(T));
+    }
+    static void put(std::string &out, const std::string &value) {
+        put(out, uint32_t(value.size()));
+        out += value;
+    }
+    static std::string headerBytes() {
+        std::string header = "DKVTC001";
+        put(header, std::string(DARK_SHADER_TRANSLATOR_HASH));
+        return header;
+    }
+    static void encode(std::string &out, const Vulkan::TranslatedShader &shader) {
+        put(out, shader.entry);
+        put(out, uint32_t(shader.attributes.size()));
+        for (const auto &a : shader.attributes) {
+            put(out, a.location);
+            put(out, a.count);
+            put(out, a.name);
+        }
+        put(out, shader.textures);
+        put(out, shader.cubes);
+        put(out, uint32_t(shader.varyingMask));
+        put(out, uint32_t(shader.mayDiscard));
+        put(out, uint32_t(shader.spirv.size()));
+        out.append(reinterpret_cast<const char *>(shader.spirv.data()), shader.spirv.size() * 4);
+    }
+    static bool decode(Reader &in, Vulkan::TranslatedShader &shader) {
+        uint32_t count = 0, mask = 0, discard = 0, words = 0;
+        if (!in.get(shader.entry) || !in.get(count) || count > 64)
+            return false;
+        shader.attributes.resize(count);
+        for (auto &a : shader.attributes)
+            if (!in.get(a.location) || !in.get(a.count) || !in.get(a.name))
+                return false;
+        if (!in.get(shader.textures) || !in.get(shader.cubes) || !in.get(mask) || !in.get(discard) ||
+            !in.get(words) || in.remaining() != size_t(words) * 4 || !words)
+            return false;
+        shader.varyingMask = uint16_t(mask);
+        shader.mayDiscard = discard != 0;
+        shader.spirv.resize(words);
+        std::memcpy(shader.spirv.data(), in.data + in.offset, size_t(words) * 4);
+        return true;
+    }
+    mutable std::mutex mutex;
+    std::filesystem::path path;
+    std::unordered_map<uint64_t, Vulkan::TranslatedShader> entries;
+    bool writable = false;
+};
 bool envFlag(const char *name, bool fallback = false) {
     const char *value = std::getenv(name);
     return value && *value ? *value == '1' : fallback;
@@ -518,6 +677,9 @@ struct EnginePreviewVulkan::Impl {
                           nativeSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout worldLayout = VK_NULL_HANDLE, nativeLayout = VK_NULL_HANDLE;
     bool keepSpirv = false;
+    TranslationCache translationCache;
+    uint64_t translationHits = 0, savedPipelineCompiles = 0;
+    std::filesystem::path pipelineCachePath;
     std::vector<VkDescriptorPool> uniformPools;
     std::vector<VkShaderModule> modules;
 
@@ -729,6 +891,8 @@ struct EnginePreviewVulkan::Impl {
         nativeBcRequested = envFlag("DARK_VULKAN_NATIVE_BC", true);
         nativeAlphaAlways = envFlag("DARK_VULKAN_ALPHA_ALWAYS");
         createDevice();
+        if (!cacheDirectory().empty())
+            translationCache.open(cacheDirectory() / "vulkan_translations.bin");
         createLayouts();
         createNativeShaders();
         const auto sampledTarget = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -998,7 +1162,72 @@ struct EnginePreviewVulkan::Impl {
                             (formatFeatures(VK_FORMAT_BC3_UNORM_BLOCK) & bcNeeds) == bcNeeds;
         dynamicUniforms = properties.limits.maxDescriptorSetUniformBuffersDynamic >= uniformCount;
         VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        const auto initial = loadPipelineCache();
+        cacheInfo.initialDataSize = initial.size();
+        cacheInfo.pInitialData = initial.empty() ? nullptr : initial.data();
         check(vkCreatePipelineCache(device, &cacheInfo, nullptr, &pipelineCache), "Create Vulkan pipeline cache");
+    }
+    // The driver's compiled pipelines, one file per GPU and driver build: a
+    // driver update or another device starts over (Vulkan's cache header
+    // carries vendor, device and the driver's pipelineCacheUUID).
+    std::vector<char> loadPipelineCache() {
+        if (cacheDirectory().empty())
+            return {};
+        char name[96];
+        std::snprintf(name, sizeof name, "vulkan_pipelines_%04x_%04x_%08x.bin", properties.vendorID,
+                      properties.deviceID, properties.driverVersion);
+        pipelineCachePath = cacheDirectory() / name;
+        std::error_code error;
+        for (const auto &entry : std::filesystem::directory_iterator(cacheDirectory(), error)) {
+            const auto file = entry.path().filename().string();
+            if (file.rfind("vulkan_pipelines_", 0) == 0 && entry.path() != pipelineCachePath)
+                std::filesystem::remove(entry.path(), error);
+        }
+        std::vector<char> bytes;
+        if (std::FILE *f = std::fopen(pipelineCachePath.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            bytes.resize(size_t(std::max(0L, std::ftell(f))));
+            std::fseek(f, 0, SEEK_SET);
+            if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size())
+                bytes.clear();
+            std::fclose(f);
+        }
+        uint32_t header[4]{};
+        if (bytes.size() >= 16 + VK_UUID_SIZE)
+            std::memcpy(header, bytes.data(), sizeof header);
+        const bool valid = bytes.size() >= 16 + VK_UUID_SIZE && header[0] >= 16 + VK_UUID_SIZE &&
+                           header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && header[2] == properties.vendorID &&
+                           header[3] == properties.deviceID &&
+                           !std::memcmp(bytes.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE);
+        std::fprintf(stderr, "[VulkanCache] pipelines %s (%zu bytes) %s\n", valid ? "loaded" : "new",
+                     valid ? bytes.size() : size_t(0), pipelineCachePath.c_str());
+        if (!valid)
+            bytes.clear();
+        return bytes;
+    }
+    void savePipelineCache() {
+        if (pipelineCachePath.empty() || !pipelineCache || pipelineCompiles == savedPipelineCompiles)
+            return;
+        size_t size = 0;
+        if (vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS || !size)
+            return;
+        std::vector<char> bytes(size);
+        if (vkGetPipelineCacheData(device, pipelineCache, &size, bytes.data()) != VK_SUCCESS)
+            return;
+        const auto temporary = pipelineCachePath.string() + ".tmp";
+        std::FILE *f = std::fopen(temporary.c_str(), "wb");
+        if (!f)
+            return;
+        const bool written = std::fwrite(bytes.data(), 1, size, f) == size;
+        std::fclose(f);
+        std::error_code error;
+        if (written)
+            std::filesystem::rename(temporary, pipelineCachePath, error);
+        if (!written || error)
+            return;
+        savedPipelineCompiles = pipelineCompiles;
+        std::fprintf(stderr, "[VulkanCache] pipelines saved (%zu bytes, %llu compiled)\n", size,
+                     (unsigned long long)pipelineCompiles);
     }
     void createWindowSurface() {
 #if defined(__ANDROID__)
@@ -1589,12 +1818,21 @@ struct EnginePreviewVulkan::Impl {
     // Shaders.
     Shader hlsl(const std::string &source, std::string_view entry, bool vertex) {
         Vulkan::TranslatedShader translated;
-        try {
-            translated = Vulkan::translateHlsl(source, entry, vertex);
-        } catch (const std::exception &) {
-            if (envFlag("DARK_VULKAN_DUMP_SHADERS"))
-                std::fprintf(stderr, "[VulkanShader] failed HLSL:\n%s\n", source.c_str());
-            throw;
+        uint64_t key = fnv1a(0xcbf29ce484222325ull, DARK_SHADER_TRANSLATOR_HASH, sizeof(DARK_SHADER_TRANSLATOR_HASH));
+        key = fnv1a(key, entry.data(), entry.size());
+        key = fnv1a(key, &vertex, 1);
+        key = fnv1a(key, source.data(), source.size());
+        if (translationCache.find(key, translated)) {
+            ++translationHits;
+        } else {
+            try {
+                translated = Vulkan::translateHlsl(source, entry, vertex);
+            } catch (const std::exception &) {
+                if (envFlag("DARK_VULKAN_DUMP_SHADERS"))
+                    std::fprintf(stderr, "[VulkanShader] failed HLSL:\n%s\n", source.c_str());
+                throw;
+            }
+            translationCache.store(key, translated);
         }
         Shader shader;
         shader.module = createModule(translated.spirv);
@@ -1804,6 +2042,65 @@ return color;
         return &made;
     }
 
+    // Every world program the original title can request: each material
+    // permutation (plus its alpha-always variant) and every vertex option in
+    // the original program cache, with each live varying mask.
+    void enumerateWorldShaders() {
+        for (const auto &source : worldFragmentSources) {
+            Native::WorldDraw draw;
+            draw.fragmentName = source.name;
+            draw.fragmentFlags = source.flags;
+            fragmentShader(draw, source.flags);
+            draw.attributes[97] = 8;
+            fragmentShader(draw, source.flags);
+        }
+        for (const auto &key : engineWorldVertexDescriptorKeys) {
+            std::array<uint8_t, 80> bytes{};
+            std::copy(key.begin(), key.end(), bytes.begin());
+            const auto options = Native::worldVertexOptions(Native::decodeEngineVertexDescriptor(bytes));
+            vertexShader(options, 0);
+            vertexShader(options, 0, 0);
+        }
+        if (clipDistance) {
+            vertexShader(Native::WorldVertexOptions{}, 1);
+            vertexShader(Native::WorldVertexOptions{}, 1, 0);
+        }
+        vertexShader(Native::WorldVertexOptions{}, 2);
+        vertexShader(Native::WorldVertexOptions{}, 2, 0);
+        std::set<uint16_t> liveMasks;
+        for (const auto &[key, fragment] : fragmentShaders)
+            liveMasks.insert(fragment.varyingMask);
+        for (auto mask : liveMasks)
+            vertexShader(Native::WorldVertexOptions{}, 0, mask);
+    }
+    // Driver compile of one opaque and one blended world pipeline per material
+    // on the world targets, kept only in the pipeline cache: the game's own
+    // pipelines then reuse the compiled shader binaries.
+    void warmPipelines() {
+        VkPipelineColorBlendAttachmentState opaque{};
+        opaque.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                                VK_COLOR_COMPONENT_A_BIT;
+        auto blended = opaque;
+        blended.blendEnable = VK_TRUE;
+        blended.colorBlendOp = blended.alphaBlendOp = VK_BLEND_OP_ADD;
+        blended.srcColorBlendFactor = blended.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blended.dstColorBlendFactor = blended.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        unsigned failed = 0;
+        for (auto &[key, fragment] : fragmentShaders) {
+            auto &vs = vertexShader(Native::WorldVertexOptions{}, 0, fragment.varyingMask);
+            for (const auto *blend : {&opaque, &blended})
+                try {
+                    vkDestroyPipeline(device,
+                                      createPipeline(vs, &fragment, worldLayout, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                     depthFormat, *blend, false),
+                                      nullptr);
+                } catch (const std::exception &) {
+                    ++failed;
+                }
+        }
+        if (failed)
+            std::fprintf(stderr, "[VulkanWarmup] %u warm pipelines failed\n", failed);
+    }
     // Pipelines. Everything a Metal encoder sets per draw is dynamic state.
     VkPipeline createPipeline(const Shader &vs, const Shader *fs, VkPipelineLayout layout, VkFormat color,
                               VkFormat depth, const VkPipelineColorBlendAttachmentState &blend,
@@ -3772,37 +4069,35 @@ void EnginePreviewVulkan::testSpirvDirectory(const char *directory) {
     }
     std::fprintf(stderr, "[SpirvTest] done files=%zu\n", names.size());
 }
+void EnginePreviewVulkan::setCacheDirectory(const std::filesystem::path &directory) {
+    cacheDirectory() = directory;
+}
+void EnginePreviewVulkan::savePipelineCache() {
+    impl_->savePipelineCache();
+}
+void EnginePreviewVulkan::warmShaders() {
+    const auto start = std::chrono::steady_clock::now();
+    const auto translatedBefore = impl_->shaderCompiles, hitsBefore = impl_->translationHits;
+    impl_->enumerateWorldShaders();
+    const auto translated = std::chrono::steady_clock::now();
+    impl_->warmPipelines();
+    const auto done = std::chrono::steady_clock::now();
+    const auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+    std::fprintf(stderr,
+                 "[VulkanWarmup] programs=%llu (cached %llu) translate=%.2f s pipelines=%llu in %.2f s\n",
+                 (unsigned long long)(impl_->shaderCompiles - translatedBefore),
+                 (unsigned long long)(impl_->translationHits - hitsBefore), seconds(start, translated),
+                 (unsigned long long)impl_->pipelineCompiles, seconds(translated, done));
+    impl_->savePipelineCache();
+}
 uint32_t EnginePreviewVulkan::validateShaders() {
     Impl renderer(nullptr, 64, 64, 1, MetalDisplayPrecision::Compatibility8);
     const char *dumpDir = std::getenv("DARK_VULKAN_DUMP_DIR");
     renderer.keepSpirv = dumpDir && *dumpDir;
-    for (const auto &source : worldFragmentSources) {
-        Native::WorldDraw draw;
-        draw.fragmentName = source.name;
-        draw.fragmentFlags = source.flags;
-        renderer.fragmentShader(draw, source.flags);
-        draw.attributes[97] = 8;
-        renderer.fragmentShader(draw, source.flags);
-    }
-    // Every vertex option represented in the original program cache.
-    for (const auto &key : engineWorldVertexDescriptorKeys) {
-        std::array<uint8_t, 80> bytes{};
-        std::copy(key.begin(), key.end(), bytes.begin());
-        const auto options = Native::worldVertexOptions(Native::decodeEngineVertexDescriptor(bytes));
-        renderer.vertexShader(options, 0);
-        renderer.vertexShader(options, 0, 0);
-    }
-    if (renderer.clipDistance) {
-        renderer.vertexShader(Native::WorldVertexOptions{}, 1);
-        renderer.vertexShader(Native::WorldVertexOptions{}, 1, 0);
-    }
-    renderer.vertexShader(Native::WorldVertexOptions{}, 2);
-    renderer.vertexShader(Native::WorldVertexOptions{}, 2, 0);
+    renderer.enumerateWorldShaders();
     std::set<uint16_t> liveMasks;
     for (const auto &[key, fragment] : renderer.fragmentShaders)
         liveMasks.insert(fragment.varyingMask);
-    for (auto mask : liveMasks)
-        renderer.vertexShader(Native::WorldVertexOptions{}, 0, mask);
     std::fprintf(stderr, "[VulkanShaders] unique live varying masks=%zu\n", liveMasks.size());
     // Pipelines: the driver compiles the final program here, so a shader that
     // translates cleanly can still fail. Build one world pipeline per fragment

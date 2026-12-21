@@ -56,6 +56,14 @@ add_library(DarkVulkan STATIC engine_preview_vulkan.cpp shader_translation_vulka
 target_compile_features(DarkVulkan PUBLIC cxx_std_20)
 # ENABLE_HLSL exposes glslang's HLSL entry points in its public headers.
 target_compile_definitions(DarkVulkan PRIVATE ENABLE_HLSL=1 DARK_VULKAN_SPIRV_VALIDATE=1)
+# Translation cache key: the translator source and this file (which pins the
+# glslang/SPIRV-Tools versions). Either changing re-translates every shader.
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/shader_translation_vulkan.cpp" dark_translator_source_hash)
+file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" dark_translator_pins_hash)
+string(SHA256 dark_translator_hash "${dark_translator_source_hash}${dark_translator_pins_hash}")
+string(SUBSTRING "${dark_translator_hash}" 0 16 dark_translator_hash)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS shader_translation_vulkan.cpp)
+target_compile_definitions(DarkVulkan PRIVATE DARK_SHADER_TRANSLATOR_HASH="${dark_translator_hash}")
 target_include_directories(DarkVulkan PUBLIC "${PROJECT_SOURCE_DIR}" PRIVATE "${CMAKE_BINARY_DIR}/native_shaders")
 target_link_libraries(DarkVulkan PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits
     spirv-cross-core SPIRV-Tools-static)
