@@ -24,6 +24,13 @@ add_compile_definitions(DARK_HOST_POSIX=1)
 # The NDK makes -Wformat-security an error; the diagnostics print fixed
 # internal format tables, which macOS and Windows already accept.
 add_compile_options(-Wno-error=format-security)
+# Every device that runs this (Vulkan 1.3, 2019+ Snapdragon/Dimensity/Tensor)
+# is ARMv8.2-A or newer. Targeting it inlines LSE atomics instead of the
+# baseline's outlined __aarch64_* helper calls, which showed up in profiles of
+# every hot thread (shared_ptr counts, guest atomics).
+add_compile_options(-march=armv8.2-a -fno-semantic-interposition)
+# Bind calls inside libdarkrecomp.so directly instead of through the PLT.
+add_link_options(-Wl,-Bsymbolic)
 
 set(ENV{DARK_HOST_PROFILE} android)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/recompile.py"
