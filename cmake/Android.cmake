@@ -110,7 +110,9 @@ target_include_directories(DarkRuntime PRIVATE "${DARK_SHADER_DIR}")
 
 if(NOT DARK_ANDROID_RUNTIME_ONLY)
     add_subdirectory(renderer/vulkan)
-    add_subdirectory(app/android)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/app/android/CMakeLists.txt")
+        add_subdirectory(app/android)
+    endif()
 endif()
 
 # Headless device probe: the runtime with no renderer (tools/android/runtime_probe.cpp).
