@@ -109,8 +109,8 @@ class VideoMenu(unittest.TestCase):
                     elif text.startswith("["):
                         value = text[1:-1].strip()
                         expected = translations["UNBOUND"] if value == "UNBOUND" else value
-                        self.assertEqual(ru_text, "[" + expected.center(8) + "]")
-                        self.assertEqual(len(ru_text), 10, "binding hit rectangles must stay fixed")
+                        self.assertEqual(ru_text, "[" + expected.center(len(text) - 2) + "]")
+                        self.assertEqual(len(ru_text), len(text), "binding hit rectangles must stay fixed")
                     elif text.startswith("PAGE "):
                         self.assertEqual(ru_text, translations["PAGE"] + text[4:])
                     else:
@@ -135,7 +135,7 @@ class VideoMenu(unittest.TestCase):
     def test_original_round_trip_and_untouched_pages(self):
         for (before, raw), (after, _) in zip(registries(self.source), registries(self.output)):
             self.assertEqual(before.encode(), raw)
-            self.assertEqual(len(before.roots) + 6, len(after.roots))
+            self.assertEqual(len(before.roots) + 7, len(after.roots))
             for original, edited in zip(before.roots, after.roots):
                 if before.decode(original)[1] not in ("options_video", "options_subtitles", "options_controller",
                         "MainMenu_NoCheckpoint", "MainMenu_GotCheckpoint", "GAMEMENU_real"):
@@ -207,7 +207,7 @@ class VideoMenu(unittest.TestCase):
                 edited, = [n for n in after.roots if after.decode(n) == ("WINDOW", name)]
                 previous = [tree(before, n) for n in original.children]
                 added = [n for n in edited.children if tree(after, n) not in previous]
-                self.assertEqual(len(added), 6 if name == "options_controller" else 1)
+                self.assertEqual(len(added), 7 if name == "options_controller" else 1)
                 self.assertEqual([tree(after, n) for n in edited.children if n not in added], previous)
                 entry, = [n for n in added if dict(after.decode(c) for c in n.children).get("SCRIPT_PRESSED") ==
                           ("darkrecomp.keybindings" if name == "options_controller"
