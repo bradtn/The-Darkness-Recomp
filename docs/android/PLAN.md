@@ -21,7 +21,14 @@ port depends on: the translated game code compiles and runs correctly on AArch64
 | 2. `platform/android`: POSIX/Linux stand-ins for the Windows APIs the runtime uses | done; headless `DarkRuntimeProbe` links |
 | 3. XMA codec (pinned FFmpeg) cross-built for `aarch64-linux-android` | done (part of `tools/build_android.sh`) |
 | 4. `renderer/vulkan`: Vulkan 1.1 backend mirroring `renderer/metal` | done, lavapipe pixel checks pass; Vulkan smoke test passes on the Thor (Adreno 740, BC textures native) |
-| 5. `app/android`: NativeActivity shell, gamepad, APK (`tools/android/package_apk.sh`, no Gradle) | written; first on-device run next |
+| 5. `app/android`: NativeActivity shell, gamepad, APK (`tools/android/package_apk.sh`, no Gradle) | boots to the 3D title screen at ~60 fps on a Snapdragon 8 Elite Gen 5 (Adreno 840); gamepad play untested |
+
+Adreno notes: the driver rejects pipelines whose vertex inputs carry glslang's
+bracketed HLSL debug names (`input.tex[0]`) when they reach a varying, so the
+Vulkan backend strips OpName/OpMemberName before module creation. Android also
+reports `VK_SUBOPTIMAL_KHR` every frame on a rotated panel with an identity
+pre-transform; the backend keeps the swapchain. `smoke=shaders` builds every
+world pipeline; `DARK_VULKAN_SPIRV_TEST=<dir>` builds each `vs-*.spv` there.
 | 6. Bundled Turnip driver option for Adreno (as UnleashedRecomp-Android does) | later |
 
 ## Layout
