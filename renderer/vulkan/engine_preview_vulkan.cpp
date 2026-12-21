@@ -1481,7 +1481,7 @@ struct EnginePreviewVulkan::Impl {
     std::unique_ptr<Frame> newFrame() {
         auto frame = std::make_unique<Frame>();
         VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        poolInfo.flags = 0; // Buffers are reused every frame; transient made Adreno free and rebuild them on reset.
+        poolInfo.flags = 0; // Buffers are reused every frame, not short-lived.
         poolInfo.queueFamilyIndex = family;
         check(vkCreateCommandPool(device, &poolInfo, nullptr, &frame->pool), "Create Vulkan command pool");
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
