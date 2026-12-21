@@ -21,6 +21,9 @@ option(DARK_ANDROID_RUNTIME_ONLY "Build the translation and runtime libraries wi
 
 # Shared runtime switches: the POSIX host branches that macOS introduced.
 add_compile_definitions(DARK_HOST_POSIX=1)
+# The NDK makes -Wformat-security an error; the diagnostics print fixed
+# internal format tables, which macOS and Windows already accept.
+add_compile_options(-Wno-error=format-security)
 
 set(ENV{DARK_HOST_PROFILE} android)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/recompile.py"
