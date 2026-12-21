@@ -15,7 +15,9 @@ from native_imports import generate as generate_imports
 
 ROOT = Path(__file__).resolve().parents[1]
 XENON = ROOT / "refs/UnleashedRecomp/tools/XenonRecomp"
-HOST_PROFILE = "macos" if sys.platform == "darwin" else "default"
+# DARK_HOST_PROFILE selects the generator profile when cross-compiling, for
+# example "android" from a Linux host. Unset, the host decides.
+HOST_PROFILE = os.environ.get("DARK_HOST_PROFILE") or ("macos" if sys.platform == "darwin" else "default")
 
 
 def sha256(path: Path) -> str:

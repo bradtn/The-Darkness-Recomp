@@ -27,6 +27,38 @@ def decrypt(data: bytes, key: bytes) -> bytes:
         if result or written.value != len(data):
             raise RuntimeError(f'macOS AES decoding failed ({result})')
         return output.raw
+    if sys.platform.startswith('linux'):
+        # OpenSSL EVP with CBC, a zero IV and no padding: the same contract as
+        # the CommonCrypto and CNG paths above. Android/Linux build hosts.
+        import ctypes.util
+        name = ctypes.util.find_library('crypto') or 'libcrypto.so.3'
+        crypto = ctypes.CDLL(name)
+        crypto.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+        crypto.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+        crypto.EVP_aes_128_cbc.restype = ctypes.c_void_p
+        crypto.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                              ctypes.c_char_p, ctypes.c_char_p]
+        crypto.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        crypto.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                             ctypes.c_char_p, ctypes.c_int]
+        crypto.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        context = crypto.EVP_CIPHER_CTX_new()
+        if not context:
+            raise RuntimeError('OpenSSL AES context allocation failed')
+        try:
+            output = ctypes.create_string_buffer(len(data) + 16)
+            written, final = ctypes.c_int(), ctypes.c_int()
+            if (crypto.EVP_DecryptInit_ex(context, crypto.EVP_aes_128_cbc(), None, key, bytes(16)) != 1
+                    or crypto.EVP_CIPHER_CTX_set_padding(context, 0) != 1
+                    or crypto.EVP_DecryptUpdate(context, output, ctypes.byref(written), data, len(data)) != 1
+                    or crypto.EVP_DecryptFinal_ex(context, ctypes.byref(output, written.value),
+                                                  ctypes.byref(final)) != 1):
+                raise RuntimeError('OpenSSL AES decoding failed')
+            if written.value + final.value != len(data):
+                raise ValueError('Incomplete AES output')
+            return output.raw[:len(data)]
+        finally:
+            crypto.EVP_CIPHER_CTX_free(context)
     cng = ctypes.WinDLL('bcrypt')
     handle = ctypes.c_void_p
     ulong = ctypes.c_ulong

@@ -63,6 +63,19 @@ cr_as_local = false
 non_volatile_local_ranges = []
 non_argument_local_ranges = []
 
+# Android (arm64, NDK clang) shares the portable macOS generator profile: every
+# register lives in PPCContext and register_sync is unnecessary.
+[android]
+register_sync = []
+
+[android.main]
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_volatile_local_ranges = []
+non_argument_local_ranges = []
+
 # Stack probe: reads the requested frame size in r12 from every caller.
 [[register_sync]]
 target = 0x829B8B64
