@@ -1841,8 +1841,9 @@ struct EnginePreviewVulkan::Impl {
             }
     }
     const bool mergeDepthOnlyDraws = [] {
+        // Off by default: it broke textures and froze gameplay on the Thor.
         const char *value = std::getenv("DARK_VULKAN_MERGE_DEPTH_ONLY");
-        return !value || std::strcmp(value, "0") != 0;
+        return value && std::strcmp(value, "1") == 0;
     }();
     uint64_t mergedDepthOnlyDraws = 0;
     static constexpr uint32_t passProfileLimit = 256;
