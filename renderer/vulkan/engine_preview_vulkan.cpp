@@ -752,6 +752,12 @@ struct EnginePreviewVulkan::Impl {
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquire = VK_NULL_HANDLE;
         VkQueryPool occlusion = VK_NULL_HANDLE, timestamps = VK_NULL_HANDLE;
+        // DARK_VULKAN_PASS_PROFILE=1: a timestamp around every pass.
+        VkQueryPool passStamps = VK_NULL_HANDLE;
+        struct PassRecord {
+            uint32_t width, height, colorFormat, flags, draws;
+        };
+        std::vector<PassRecord> passRecords;
         std::vector<VkDescriptorPool> descriptorPools;
         size_t descriptorPool = 0;
         std::vector<UniformChunk> uniforms;
@@ -843,7 +849,7 @@ struct EnginePreviewVulkan::Impl {
 
     // Open dynamic-rendering instance; the Metal render encoder equivalent.
     struct Pass {
-        bool open = false, query = false, general = false;
+        bool open = false, query = false, general = false, profiled = false;
         uint32_t querySlot = 0;
         ImagePtr color, depth;
         uint32_t layer = 0;
@@ -1037,6 +1043,8 @@ struct EnginePreviewVulkan::Impl {
                 vkDestroyQueryPool(device, frame->occlusion, nullptr);
             if (frame->timestamps)
                 vkDestroyQueryPool(device, frame->timestamps, nullptr);
+            if (frame->passStamps)
+                vkDestroyQueryPool(device, frame->passStamps, nullptr);
             if (frame->fence)
                 vkDestroyFence(device, frame->fence, nullptr);
             if (frame->acquire)
@@ -1516,6 +1524,10 @@ struct EnginePreviewVulkan::Impl {
             queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
             queryInfo.queryCount = 2;
             check(vkCreateQueryPool(device, &queryInfo, nullptr, &frame->timestamps), "Create Vulkan timestamps");
+            if (passProfile) {
+                queryInfo.queryCount = passProfileLimit * 2;
+                check(vkCreateQueryPool(device, &queryInfo, nullptr, &frame->passStamps), "Create Vulkan pass timestamps");
+            }
         }
         return frame;
     }
@@ -1549,6 +1561,9 @@ struct EnginePreviewVulkan::Impl {
             vkCmdWriteTimestamp(frame->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, frame->timestamps, 0);
             frame->timestamped = true;
         }
+        if (frame->passStamps)
+            vkCmdResetQueryPool(frame->command, frame->passStamps, 0, passProfileLimit * 2);
+        frame->passRecords.clear();
         frame->serial = graveyard.recordingSerial;
         current = std::move(frame);
         commandFrameId = 0;
@@ -1742,6 +1757,18 @@ struct EnginePreviewVulkan::Impl {
         // transition() may have closed a previous pass; this one starts clean.
         info.renderArea = {{0, 0}, extent};
         info.layerCount = 1;
+        if (current->passStamps && current->passRecords.size() < passProfileLimit) {
+            const uint32_t flags = (color.image ? 1u : 0u) | (depth.image ? 2u : 0u) |
+                                   (colorInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 4u : 0u) |
+                                   (depthInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 8u : 0u) |
+                                   (colorInfo.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 16u : 0u) |
+                                   (depthInfo.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 32u : 0u);
+            current->passRecords.push_back({extent.width, extent.height,
+                                            color.image ? uint32_t(color.image->format) : 0u, flags, 0});
+            vkCmdWriteTimestamp(current->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, current->passStamps,
+                                uint32_t(current->passRecords.size() - 1) * 2);
+            pass.profiled = true;
+        }
         vk13.CmdBeginRendering(current->command, &info);
         pass.open = true;
         pass.color = color.image;
@@ -1806,12 +1833,64 @@ struct EnginePreviewVulkan::Impl {
                 pendingClears.clear();
             }
     }
+    static constexpr uint32_t passProfileLimit = 256;
+    const bool passProfile = [] {
+        const char *value = std::getenv("DARK_VULKAN_PASS_PROFILE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    struct PassTotal {
+        double ms = 0;
+        uint64_t count = 0, draws = 0;
+    };
+    std::map<std::array<uint32_t, 4>, PassTotal> passTotals;
+    uint64_t passProfileFrames = 0;
+    double passProfileFrameMs = 0;
+    void collectPassProfile(Frame &f) {
+        const auto n = uint32_t(f.passRecords.size());
+        std::vector<uint64_t> stamps(size_t(n) * 2);
+        if (vkGetQueryPoolResults(device, f.passStamps, 0, n * 2, stamps.size() * sizeof(uint64_t), stamps.data(),
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            return;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto &r = f.passRecords[i];
+            if (stamps[i * 2 + 1] < stamps[i * 2])
+                continue;
+            auto &t = passTotals[{r.width, r.height, r.colorFormat, r.flags}];
+            t.ms += double(stamps[i * 2 + 1] - stamps[i * 2]) * properties.limits.timestampPeriod / 1e6;
+            ++t.count;
+            t.draws += r.draws;
+        }
+        passProfileFrameMs += f.timing.gpuMilliseconds > 0 ? f.timing.gpuMilliseconds : 0;
+        if (++passProfileFrames < 300)
+            return;
+        std::vector<std::pair<std::array<uint32_t, 4>, PassTotal>> sorted(passTotals.begin(), passTotals.end());
+        std::sort(sorted.begin(), sorted.end(), [](auto &a, auto &b) { return a.second.ms > b.second.ms; });
+        double total = 0;
+        for (auto &e : sorted)
+            total += e.second.ms;
+        std::fprintf(stderr, "[PassProfile] frames=%llu gpuFrame=%.2fms passes=%.2fms/frame kinds=%zu\n",
+                     (unsigned long long)passProfileFrames, passProfileFrameMs / passProfileFrames,
+                     total / passProfileFrames, sorted.size());
+        for (size_t i = 0; i < sorted.size() && i < 16; ++i) {
+            const auto &[k, t] = sorted[i];
+            std::fprintf(stderr,
+                         "[PassProfile] %ux%u fmt=%u flags=0x%x perFrame=%.2f ms=%.3f/frame draws=%.1f/pass\n", k[0],
+                         k[1], k[2], k[3], double(t.count) / passProfileFrames, t.ms / passProfileFrames,
+                         t.count ? double(t.draws) / t.count : 0.0);
+        }
+        passTotals.clear();
+        passProfileFrames = 0;
+        passProfileFrameMs = 0;
+    }
     void endPass() {
         if (!pass.open)
             return;
         if (pass.query)
             vkCmdEndQuery(current->command, current->occlusion, pass.querySlot);
         vk13.CmdEndRendering(current->command);
+        if (pass.profiled)
+            vkCmdWriteTimestamp(current->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, current->passStamps,
+                                uint32_t(current->passRecords.size() - 1) * 2 + 1);
         pass = {};
         invalidateBindings();
     }
@@ -1932,6 +2011,8 @@ struct EnginePreviewVulkan::Impl {
                         f.timing.gpuMilliseconds =
                             double(stamps[1] - stamps[0]) * properties.limits.timestampPeriod / 1e6;
                 }
+                if (f.passStamps && !f.passRecords.empty())
+                    collectPassProfile(f);
                 timing.completedFrameId = frameId;
                 timing.gpuMilliseconds = f.timing.gpuMilliseconds;
                 timing.completedIntegrity = {};
@@ -3416,6 +3497,8 @@ return color;
             }
         }
         ++draws;
+        if (pass.profiled)
+            ++current->passRecords.back().draws;
         Native::recordWorldSubmission(draw.material);
         return true;
     }
@@ -3677,6 +3760,8 @@ return color;
                            sizeof(mesh.projection), mesh.projection.data());
         vkCmdDrawIndexed(c, uint32_t(mesh.indices.size()), 1, 0, 0, 0);
         ++draws;
+        if (pass.profiled)
+            ++current->passRecords.back().draws;
     }
     void render(const std::vector<SimpleMesh> &meshes, const Native::PreviewFramePart &part) {
         if (part.first) {
