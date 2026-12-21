@@ -25,6 +25,7 @@ names; they are defined here with the same contracts.
 | GameController (`GCController`) | `DarkAndroidSetGamepadState` bridge fed by the app shell |
 | AudioQueue (`audio_driver.mm`) | AAudio float stereo data-callback stream, low-latency, shared mode |
 | `<execinfo.h>` (`backtrace`) | `execinfo.h` shim over `_Unwind_Backtrace` + `dladdr` (Bionic has it only from API 33) |
+| case-insensitive APFS/NTFS lookups | `DarkAndroidResolvePathCase`: exact path first, then per-component ASCII-casefold match on ENOENT; directory listings cached and revalidated by mtime. Used by every path entry point in `native_shim.cpp` and `settings_shim.cpp`. |
 | `shm_open` guest backing | `memfd_create` (in `runtime/native/runtime.cpp`) |
 
 ## What the app shell must do at startup
@@ -67,6 +68,12 @@ generated AOT include path. Differences:
 - Master volume is a gain in the data callback rather than a queue parameter.
 
 ## Known gaps
+
+- Shared code that touches game paths through `std::filesystem`/`std::ifstream`
+  directly (`runtime/native/storage.cpp`, the `exists` check in
+  `runtime/native/filesystem.cpp` before the weapon cache) bypasses the
+  case resolver. Guest file I/O (NtCreateFile, NtQueryFullAttributesFile,
+  NtQueryDirectoryFile) goes through it.
 
 - `renderer/engine/subtitle_font.cpp` uses CoreText under `DARK_HOST_POSIX`.
   Android needs its own rasterizer (FreeType or stb_truetype plus a bundled or

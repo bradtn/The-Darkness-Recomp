@@ -26,6 +26,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <dirent.h>
 #include <limits.h>
 #include <time.h>
 #include <cstdarg>
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <exception>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <vector>
 #include <deque>
@@ -99,12 +101,117 @@ NTSTATUS ntError(int e) {
         return NTSTATUS(0xc0000001u);
     }
 }
+// ANDROID: the extracted disc dump keeps the disc's casing, the game asks for
+// other casings, and ext4/f2fs app storage is case-sensitive (macOS and
+// Windows are not). Paths are tried exactly first; only an ENOENT walks the
+// components and matches each one ASCII-case-insensitively. Listings are
+// cached per directory: lowercase name -> on-disk names (sorted, first wins).
+struct CaseListing {
+    timespec modified{};
+    std::unordered_map<std::string, std::string> names;
+};
+std::mutex caseCacheMutex;
+std::unordered_map<std::string, std::shared_ptr<const CaseListing>> caseCache;
+constexpr size_t caseCacheLimit = 512;
+std::string asciiLower(std::string_view s) {
+    std::string out(s);
+    for (auto &c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    return out;
+}
+// A cached listing stays valid while the directory's mtime is unchanged
+// (creating, removing or renaming an entry bumps it), so a lookup for a file
+// that really is missing costs one stat, not a re-read of the directory.
+std::shared_ptr<const CaseListing> listDirectory(const std::string &dir) {
+    const char *name = dir.empty() ? "." : dir.c_str();
+    struct stat ds{};
+    if (stat(name, &ds) || !S_ISDIR(ds.st_mode))
+        return {};
+    {
+        std::lock_guard lock(caseCacheMutex);
+        if (auto found = caseCache.find(dir); found != caseCache.end() &&
+            found->second->modified.tv_sec == ds.st_mtim.tv_sec &&
+            found->second->modified.tv_nsec == ds.st_mtim.tv_nsec)
+            return found->second;
+    }
+    DIR *d = opendir(name);
+    if (!d)
+        return {};
+    auto listing = std::make_shared<CaseListing>();
+    listing->modified = ds.st_mtim;
+    std::vector<std::string> entries;
+    while (dirent *e = readdir(d))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            entries.emplace_back(e->d_name);
+    closedir(d);
+    // Sorted so that a dump holding two casings of one name resolves the same
+    // way on every run.
+    std::sort(entries.begin(), entries.end());
+    for (auto &entry : entries)
+        listing->names.emplace(asciiLower(entry), entry);
+    std::lock_guard lock(caseCacheMutex);
+    if (caseCache.size() >= caseCacheLimit)
+        caseCache.clear();
+    caseCache[dir] = listing;
+    return listing;
+}
+// The on-disk spelling of `name` inside `dir`, if any entry matches.
+std::optional<std::string> matchComponent(const std::string &dir, const std::string &name) {
+    auto listing = listDirectory(dir);
+    if (!listing)
+        return std::nullopt;
+    if (auto found = listing->names.find(asciiLower(name)); found != listing->names.end())
+        return found->second;
+    return std::nullopt;
+}
+} // namespace
+
+std::string DarkAndroidResolvePathCase(const std::string &path) {
+    struct stat s{};
+    if (path.empty() || !lstat(path.c_str(), &s) || errno != ENOENT)
+        return path;
+    // Walk from the root (or the working directory). The first component that
+    // matches nothing ends the walk: the rest keeps the requested spelling, so
+    // a new file is created under its own name inside the resolved parents.
+    const bool absolute = path.front() == '/';
+    std::string resolved = absolute ? "/" : "";
+    auto child = [&](const std::string &name) {
+        return resolved.empty() ? name : resolved.back() == '/' ? resolved + name : resolved + "/" + name;
+    };
+    size_t start = absolute ? 1 : 0;
+    while (start < path.size()) {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos)
+            end = path.size();
+        const std::string name = path.substr(start, end - start);
+        start = end + 1;
+        if (name.empty())
+            continue;
+        std::string next = child(name);
+        if (name != "." && name != ".." && lstat(next.c_str(), &s)) {
+            auto match = matchComponent(resolved, name);
+            if (!match) {
+                if (start < path.size())
+                    next += "/" + path.substr(start);
+                return next;
+            }
+            next = child(*match);
+        }
+        resolved = std::move(next);
+    }
+    if (path.back() == '/' && resolved.back() != '/')
+        resolved += '/';
+    return resolved.empty() ? path : resolved;
+}
+
+namespace {
 std::string nativePath(const char *p) {
     std::string s = p ? p : "";
     if (s.starts_with("\\??\\"))
         s.erase(0, 4);
     std::replace(s.begin(), s.end(), '\\', '/');
-    return s;
+    return DarkAndroidResolvePathCase(s);
 }
 std::string nativePath(const wchar_t *p) { return nativePath(DarkMacUtf8(p).c_str()); }
 // ANDROID: the Linux thread id is a syscall; cache it per thread. The macOS

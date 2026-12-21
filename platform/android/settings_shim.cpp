@@ -1,5 +1,6 @@
 // Ported from platform/macos/settings_shim.mm; POSIX only, nothing Darwin-specific.
 #include "windows.h"
+#include "android_shim.h"
 #include <cerrno>
 #include <filesystem>
 #include <string>
@@ -32,7 +33,7 @@ UINT GetTempFileNameW(const wchar_t *directory, const wchar_t *prefix, UINT uniq
         return 0;
     }
     try {
-        const auto root = std::filesystem::path(DarkMacUtf8(directory));
+        const auto root = std::filesystem::path(DarkAndroidResolvePathCase(DarkMacUtf8(directory)));
         const auto shortPrefix = DarkMacUtf8(std::wstring(prefix ? prefix : L"tmp").substr(0, 3).c_str());
         std::string path;
         if (unique) {
@@ -75,7 +76,8 @@ BOOL CopyFileW(const wchar_t *source, const wchar_t *destination, BOOL failIfExi
         const auto options = failIfExists ? std::filesystem::copy_options::none
                                           : std::filesystem::copy_options::overwrite_existing;
         const bool result =
-            std::filesystem::copy_file(DarkMacUtf8(source), DarkMacUtf8(destination), options, error);
+            std::filesystem::copy_file(DarkAndroidResolvePathCase(DarkMacUtf8(source)),
+                                       DarkAndroidResolvePathCase(DarkMacUtf8(destination)), options, error);
         SetLastError(result ? ERROR_SUCCESS : settingsError(error.value()));
         return result;
     } catch (...) {

@@ -3,6 +3,7 @@
 // layer. Nothing in the shared runtime includes this header; it is the glue
 // between app/android and the Windows-API stand-ins in native_shim.cpp.
 #include <cstdint>
+#include <string>
 
 // Paths. GetModuleFileNameW returns the module path (readlink(/proc/self/exe)
 // is app_process64 inside an APK, so the app must set it). The data directory
@@ -12,6 +13,13 @@ void DarkAndroidSetModulePath(const char *path);
 void DarkAndroidSetDataDirectory(const char *path);
 const char *DarkAndroidModulePath();
 const char *DarkAndroidDataDirectory();
+
+// Case-insensitive lookup for existing paths: returns `path` unchanged when it
+// exists (or fails for a reason other than ENOENT), otherwise the on-disk
+// spelling of each existing component, ASCII-casefolded. Components that do
+// not exist keep the requested spelling, so it is safe for paths to create.
+// Every file entry point in native_shim.cpp goes through it.
+std::string DarkAndroidResolvePathCase(const std::string &path);
 
 // Gamepad bridge. The activity's input queue (AInputEvent) feeds one slot per
 // user; XInputGetState reads it. `buttons` uses the XINPUT_GAMEPAD_* bits from
