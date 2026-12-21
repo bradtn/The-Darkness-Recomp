@@ -741,6 +741,9 @@ struct EnginePreviewVulkan::Impl {
     };
     // Everything one submission needs until its fence signals.
     struct Frame {
+        // Resource descriptor sets written this frame, by content: draws that
+        // share textures reuse one set instead of allocating and writing anew.
+        std::unordered_map<uint64_t, std::vector<std::pair<std::array<uint64_t, 34>, VkDescriptorSet>>> resourceSets;
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer command = VK_NULL_HANDLE, upload = VK_NULL_HANDLE;
         bool uploadOpen = false, timestamped = false, presented = false;
@@ -911,6 +914,13 @@ struct EnginePreviewVulkan::Impl {
     MetalQueryInfo queryCounters;
     // Why render passes restart: each restart stores and reloads the
     // attachments on a tiled GPU.
+    struct FragmentIndexHash {
+        size_t operator()(const std::pair<std::string_view, unsigned> &key) const noexcept {
+            return std::hash<std::string_view>{}(key.first) * 31 + key.second;
+        }
+    };
+    std::unordered_map<std::pair<std::string_view, unsigned>, const WorldFragmentSource *, FragmentIndexHash> fragmentIndex;
+    uint64_t resourceSetReuses = 0;
     struct PassBreaks { uint64_t barrier = 0, target = 0, query = 0, reopen = 0, foldedClears = 0, flushedClears = 0, inPassClears = 0; } passBreaks;
     bool attachingForPass = false; // openPass is transitioning its own attachments.
     std::vector<ImagePtr> pendingClears; // Images with clearPending, flushed at submit.
@@ -1471,7 +1481,7 @@ struct EnginePreviewVulkan::Impl {
     std::unique_ptr<Frame> newFrame() {
         auto frame = std::make_unique<Frame>();
         VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        poolInfo.flags = 0; // Buffers are reused every frame; transient made Adreno free and rebuild them on reset.
         poolInfo.queueFamilyIndex = family;
         check(vkCreateCommandPool(device, &poolInfo, nullptr, &frame->pool), "Create Vulkan command pool");
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1513,6 +1523,7 @@ struct EnginePreviewVulkan::Impl {
         check(vkResetCommandPool(device, frame->pool, 0), "Reset Vulkan command pool");
         for (auto pool : frame->descriptorPools)
             vkResetDescriptorPool(device, pool, 0);
+        frame->resourceSets.clear();
         frame->descriptorPool = frame->uniformChunk = frame->stream = 0;
         frame->uniformOffset = frame->streamOffset = 0;
         frame->queries.clear();
@@ -2097,12 +2108,14 @@ NativeRasterOutput rasterMain(VertexInput input){
         // Alpha-to-coverage forces the original wrapper comparison to Always.
         // Opt-in specialization, as on Metal; off keeps the runtime compare.
         const bool alphaAlways = nativeAlphaAlways && ((word(draw.attributes.data() + 92) & 1) || draw.attributes[97] == 8);
+        // Indexed once: a linear scan of the generated table compared C
+        // strings (strlen per entry) on every draw.
+        if (fragmentIndex.empty())
+            for (const auto &source : worldFragmentSources)
+                fragmentIndex.emplace(std::pair<std::string_view, unsigned>{source.name, source.flags}, &source);
         const WorldFragmentSource *selected = nullptr;
-        for (const auto &source : worldFragmentSources)
-            if (name == source.name && flags == source.flags) {
-                selected = &source;
-                break;
-            }
+        if (auto found = fragmentIndex.find({name, flags}); found != fragmentIndex.end())
+            selected = found->second;
         if (!selected)
             throw std::runtime_error("Unsupported original fragment permutation " + std::string(name) + ":" +
                                      std::to_string(flags));
@@ -2856,7 +2869,27 @@ return color;
     void bindResources(VkCommandBuffer c, const ResourceKey &key) {
         if (resourcesBound && boundResources == key)
             return;
+        std::array<uint64_t, 34> words{};
+        for (unsigned i = 0; i < 16; ++i) {
+            words[i] = uint64_t(key.views[i]);
+            words[16 + i] = uint64_t(key.samplers[i]);
+        }
+        words[32] = uint64_t(key.storage[0]);
+        words[33] = uint64_t(key.storage[1]);
+        uint64_t hash = 1469598103934665603ull;
+        for (auto w : words)
+            hash = (hash ^ w) * 1099511628211ull;
+        auto &bucket = current->resourceSets[hash];
+        for (const auto &[stored, cached] : bucket)
+            if (stored == words) {
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, worldLayout, 1, 1, &cached, 0, nullptr);
+                boundResources = key;
+                resourcesBound = true;
+                ++resourceSetReuses;
+                return;
+            }
         const auto set = allocateSet(resourceSetLayout);
+        bucket.emplace_back(words, set);
         std::array<VkDescriptorImageInfo, 32> images{};
         std::array<VkDescriptorBufferInfo, 2> buffers{};
         std::array<VkWriteDescriptorSet, 4> writes{};
@@ -3945,7 +3978,8 @@ return color;
                      "constantSkips=%llu textureBinds=%llu stateBindings=%llu renderPasses=%llu querySegments=%llu "
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
-                     "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu\n",
+                     "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
+                     "resourceSetReuses=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -3959,7 +3993,7 @@ return color;
                      (unsigned long long)passBreaks.barrier, (unsigned long long)passBreaks.target,
                      (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
-                     (unsigned long long)passBreaks.inPassClears);
+                     (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses);
     }
 };
 
