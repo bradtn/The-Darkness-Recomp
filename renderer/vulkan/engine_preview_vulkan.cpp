@@ -1488,7 +1488,7 @@ struct EnginePreviewVulkan::Impl {
 #endif
                     )
                     swapchainDirty = true;
-                else if (presented != VK_SUCCESS)
+                else if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR)
                     throw failure("Present Vulkan swapchain image", presented);
             }
         }
