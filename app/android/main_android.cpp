@@ -51,6 +51,11 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <dlfcn.h>
+#include <unwind.h>
+#include <csignal>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -618,6 +623,23 @@ std::optional<fs::path> findGame(const ANativeActivity *activity, std::string &r
         const auto xex = path / "default.xex";
         if (access(xex.c_str(), R_OK) == 0) {
             std::printf("[Paths] game=%s (%s)\n", path.c_str(), label);
+            // A file the app cannot read (copied with the wrong owner or
+            // mode) makes the title run without it, e.g. a black 3D screen.
+            std::vector<std::string> unreadable;
+            std::error_code walkError;
+            for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, walkError), end;
+                 !walkError && it != end; it.increment(walkError)) {
+                if (!it->is_regular_file(walkError) || access(it->path().c_str(), R_OK) == 0) continue;
+                unreadable.push_back(fs::relative(it->path(), path, walkError).string());
+            }
+            if (!unreadable.empty()) {
+                std::string list;
+                for (size_t i = 0; i < unreadable.size() && i < 8; ++i) list += "\n- " + unreadable[i];
+                if (unreadable.size() > 8) list += "\n- ... and " + std::to_string(unreadable.size() - 8) + " more";
+                throw std::runtime_error("The app cannot read " + std::to_string(unreadable.size()) +
+                    " game file(s) in " + path.string() + ":" + list +
+                    "\nCopy the game folder again with a file manager, or fix the file permissions.");
+            }
             return path;
         }
         const int error = errno;
@@ -834,6 +856,70 @@ extern "C" __attribute__((visibility("default"))) void DarkActivity_onCreate(ANa
     ANativeActivity_onCreate(activity, savedState, savedStateSize); // native_app_glue: starts android_main
 }
 
+// ---- Host loop watchdog: when the frame loop stops for 3 s, log its stack
+// (module + offset per frame) once per stall, so a hang on a user's device can
+// be symbolized against the unstripped library.
+namespace hostWatch {
+std::atomic<uint64_t> beat{0};
+std::atomic<pid_t> hostThread{0};
+constexpr int kMaxFrames = 64;
+uintptr_t frames[kMaxFrames];
+std::atomic<int> frameCount{-1};
+int signalNumber() { return SIGRTMIN + 6; }
+_Unwind_Reason_Code collect(_Unwind_Context *context, void *argument) {
+    auto &count = *static_cast<int *>(argument);
+    if (count >= kMaxFrames) return _URC_END_OF_STACK;
+    frames[count++] = _Unwind_GetIP(context);
+    return _URC_NO_REASON;
+}
+void handler(int, siginfo_t *, void *) {
+    int count = 0;
+    _Unwind_Backtrace(collect, &count);
+    frameCount.store(count, std::memory_order_release);
+}
+void start() {
+    hostThread = pid_t(gettid());
+    struct sigaction action {};
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(signalNumber(), &action, nullptr) != 0) return;
+    std::thread([] {
+        uint64_t last = beat.load();
+        int stalledSeconds = 0;
+        bool reported = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const uint64_t now = beat.load();
+            if (now != last) {
+                if (reported) std::printf("[HostWatch] frame loop resumed after %d s\n", stalledSeconds);
+                last = now; stalledSeconds = 0; reported = false;
+                continue;
+            }
+            if (++stalledSeconds < 3 || reported) continue;
+            reported = true;
+            frameCount.store(-1);
+            if (syscall(SYS_tgkill, getpid(), hostThread.load(), signalNumber()) != 0) continue;
+            for (int wait = 0; wait < 100 && frameCount.load(std::memory_order_acquire) < 0; ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const int count = frameCount.load(std::memory_order_acquire);
+            std::printf("[HostWatch] frame loop stalled %d s; stack (%d frames):\n", stalledSeconds, count);
+            for (int i = 0; i < count; ++i) {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<void *>(frames[i]), &info) && info.dli_fname) {
+                    const char *slash = std::strrchr(info.dli_fname, '/');
+                    std::printf("[HostWatch]  #%02d %s+0x%zx %s\n", i, slash ? slash + 1 : info.dli_fname,
+                                size_t(frames[i] - uintptr_t(info.dli_fbase)), info.dli_sname ? info.dli_sname : "");
+                } else {
+                    std::printf("[HostWatch]  #%02d 0x%zx\n", i, size_t(frames[i]));
+                }
+            }
+            std::fflush(nullptr);
+        }
+    }).detach();
+}
+}
+
 void android_main(android_app *app) {
     redirectStdioToLogcat();
     std::puts("[Build] DarkRecomp native Android arm64 / Vulkan");
@@ -1033,7 +1119,9 @@ void android_main(android_app *app) {
         const auto epoch = std::chrono::steady_clock::now();
         auto nextFrame = epoch, nextReport = epoch + std::chrono::seconds(5);
         uint64_t frames = 0;
+        hostWatch::start();
         for (;;) {
+            hostWatch::beat.fetch_add(1, std::memory_order_relaxed);
             const bool presenting = state.resumed && state.windowReady;
             // While paused the guest blocks on frame backpressure; nothing to do
             // here but wait for the activity to come back.
