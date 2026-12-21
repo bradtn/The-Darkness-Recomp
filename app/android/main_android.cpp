@@ -781,7 +781,15 @@ void android_main(android_app *app) {
                                    "DARK_MAC_STORED_DRAW_INTO", "DARK_MAC_FRAME_PRODUCER_QOS",
                                    "DARK_MAC_CACHED_FULL_READ_WRAPPER"})
             setenv(policy, "1", 0);
-        const fs::path internal = app->activity->internalDataPath;
+        // internalDataPath is /data/user/0/<pkg>/files and /data/user/0 is a symlink to
+        // /data/data; the runtime refuses user-data roots below a link, so use the real path.
+        fs::path internal = app->activity->internalDataPath;
+        {
+            std::error_code ec;
+            fs::create_directories(internal, ec);
+            const auto real = fs::canonical(internal, ec);
+            if (!ec) internal = real;
+        }
         const fs::path bundle = extractBundledAssets(app->activity->assetManager, internal);
         // GetModuleFileNameW: the runtime takes bundled assets from this file's directory.
         DarkAndroidSetModulePath((bundle / "libdarkrecomp.so").c_str());
