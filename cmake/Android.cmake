@@ -73,6 +73,7 @@ add_library(DarkRuntime STATIC
     renderer/engine/engine_texture_constants.cpp renderer/engine/engine_vertex_descriptor.cpp
     renderer/engine/engine_palette.cpp renderer/engine/engine_vertex_program.cpp
     renderer/metal/capture/simple_mesh.cpp renderer/engine/subtitle_font.cpp)
+target_include_directories(DarkRuntime PRIVATE "${CMAKE_SOURCE_DIR}/third_party/stb")
 target_include_directories(DarkRuntime PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/native_assets")
 target_compile_options(DarkRuntime PRIVATE -ffp-model=strict -ffp-contract=off)
 target_compile_definitions(DarkRuntime PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN

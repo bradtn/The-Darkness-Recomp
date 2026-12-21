@@ -1,8 +1,14 @@
 #include "subtitle_font.h"
 #include <windows.h>
-#if DARK_HOST_POSIX
+#if defined(__APPLE__)
 #include <CoreText/CoreText.h>
 #include <CoreGraphics/CoreGraphics.h>
+#elif DARK_HOST_POSIX
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include "stb_truetype.h"
+#include <fstream>
+#include <iterator>
 #else
 #include <dwrite_1.h>
 #include <wrl/client.h>
@@ -197,7 +203,48 @@ std::shared_ptr<Definition> snapshot(uint8_t* base,uint32_t font,const char*& re
     }
     reason="metadata-valid";return result;
 }
-#if DARK_HOST_POSIX
+#if DARK_HOST_POSIX && !defined(__APPLE__)
+// Android has no Arial; Roboto shares its metrics closely enough for the
+// game's fixed glyph cells. Each glyph is scaled to fill its cell exactly,
+// matching the CoreText path below.
+struct Rasterizer {
+    struct Face {std::vector<unsigned char> data;stbtt_fontinfo info{};bool ready=false;};
+    std::vector<Face> faces;
+    bool target=false;
+    Rasterizer() {
+        ++rasterizerAttempts;
+        if(forceRasterizerUnavailableForTest)return;
+        for(const char* path:{"/system/fonts/Roboto-Regular.ttf","/system/fonts/DroidSans.ttf",
+                              "/system/fonts/NotoSansCJK-Regular.ttc","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"}) {
+            std::ifstream file(path,std::ios::binary);
+            if(!file)continue;
+            Face face;
+            face.data.assign(std::istreambuf_iterator<char>(file),{});
+            const int offset=stbtt_GetFontOffsetForIndex(face.data.data(),0);
+            face.ready=offset>=0 && stbtt_InitFont(&face.info,face.data.data(),offset);
+            if(face.ready)faces.push_back(std::move(face));
+        }
+        // stbtt_fontinfo keeps a pointer into data; moves keep the heap buffer.
+        target=!faces.empty();
+    }
+    bool glyph(uint32_t codepoint,unsigned width,unsigned height,std::vector<uint8_t>& output) {
+        if(!target || !width || !height || width>480 || height>480 || codepoint>0x10ffff)return false;
+        for(auto& face:faces) {
+            const int index=stbtt_FindGlyphIndex(&face.info,int(codepoint));
+            if(!index)continue;
+            int x0=0,y0=0,x1=0,y1=0;
+            if(!stbtt_GetGlyphBox(&face.info,index,&x0,&y0,&x1,&y1) || x1<=x0 || y1<=y0)return false;
+            const float sx=float(width)/float(x1-x0),sy=float(height)/float(y1-y0);
+            // stb places the scaled outline at its own bitmap-box origin, so
+            // the glyph's bounds land on the cell's top-left like CoreText's.
+            output.assign(size_t(width)*height,0);
+            stbtt_MakeGlyphBitmap(&face.info,output.data(),int(width),int(height),int(width),sx,sy,index);
+            return std::any_of(output.begin(),output.end(),[](auto value){return value!=0;});
+        }
+        return false;
+    }
+};
+#elif DARK_HOST_POSIX
 struct Rasterizer {
     CTFontRef font=nullptr;
     bool target=false;
