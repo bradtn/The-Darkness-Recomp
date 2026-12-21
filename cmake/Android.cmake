@@ -103,6 +103,8 @@ add_custom_target(VerifyNativeAssets
     BYPRODUCTS "${DARK_NATIVE_ASSETS_MANIFEST}" "${DARK_MENU_TEXT_HEADER}" ${DARK_SHADER_HEADERS}
         "${DARK_VIDEO_MENU}" "${DARK_VIDEO_MENU_RUSSIAN}" "${DARK_VIDEO_ARCHIVE}" "${DARK_VIDEO_MENU}.source.sha256"
     VERBATIM)
+add_custom_target(NativeShaders)
+add_dependencies(NativeShaders VerifyNativeAssets)
 add_dependencies(DarkRuntime VerifyNativeAssets)
 target_include_directories(DarkRuntime PRIVATE "${DARK_SHADER_DIR}")
 
@@ -110,3 +112,10 @@ if(NOT DARK_ANDROID_RUNTIME_ONLY)
     add_subdirectory(renderer/vulkan)
     add_subdirectory(app/android)
 endif()
+
+# Headless device probe: the runtime with no renderer (tools/android/runtime_probe.cpp).
+add_executable(DarkRuntimeProbe tools/android/runtime_probe.cpp
+    app/windows/display_settings.cpp app/windows/keyboard_settings.cpp app/windows/mouse_settings.cpp
+    runtime/native/application_poll.cpp runtime/native/light_flicker.cpp)
+target_link_libraries(DarkRuntimeProbe PRIVATE DarkRuntime)
+target_link_options(DarkRuntimeProbe PRIVATE -static-libstdc++ -Wl,--no-undefined)
