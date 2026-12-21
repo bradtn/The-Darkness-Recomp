@@ -3788,6 +3788,29 @@ uint32_t EnginePreviewVulkan::validateShaders() {
                 std::snprintf(line, sizeof line, " %s/w%u/m%03x", vertex.label.c_str(), unsigned(key[0]), mask);
                 vertexReport += line;
             }
+            if (!ok && vertexFail == 1) {
+                std::string attrs;
+                for (const auto &d : vertex.attributes)
+                    attrs += " loc" + std::to_string(d.location) + "@" + std::to_string(d.offset) + "/f" + std::to_string(d.format);
+                // Variants: attributes deduplicated by location; only the first two; a 16-byte packed stride.
+                auto copy = vertex;
+                std::vector<VkVertexInputAttributeDescription> unique;
+                for (const auto &d : vertex.attributes)
+                    if (std::none_of(unique.begin(), unique.end(), [&](auto &u) { return u.location == d.location; }))
+                        unique.push_back(d);
+                copy.attributes = unique;
+                const bool dedup = attempt(copy, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended);
+                copy.attributes.clear();
+                const bool none = attempt(copy, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended);
+                copy.attributes = vertex.attributes;
+                for (auto &d : copy.attributes) d.offset = 0;
+                const bool zeroOffsets = attempt(copy, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended);
+                copy.attributes = vertex.attributes;
+                copy.stride = 256;
+                const bool stride256 = attempt(copy, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended);
+                std::fprintf(stderr, "[VulkanVertexProbe] stride=%u attrs:%s dedup=%d none=%d zeroOffsets=%d stride256=%d\n",
+                             vertex.stride, attrs.c_str(), int(dedup), int(none), int(zeroOffsets), int(stride256));
+            }
             auto &dumped = ok ? dumpedOk : dumpedFail;
             if (renderer.keepSpirv && !vertex.spirv.empty() && dumped < 3) {
                 const std::string name = std::string(dumpDir) + "/vs-" + (ok ? "ok-" : "fail-") +
