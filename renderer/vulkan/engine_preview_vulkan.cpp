@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -3696,6 +3697,59 @@ void EnginePreviewVulkan::setDiagnostics(bool enabled) {
 }
 void EnginePreviewVulkan::inspectNextWorldFrame() {
     impl_->inspect = true;
+}
+void EnginePreviewVulkan::testSpirvDirectory(const char *directory) {
+    Impl renderer(nullptr, 64, 64, 1, MetalDisplayPrecision::Compatibility8);
+    auto load = [](const std::string &path) {
+        std::vector<uint32_t> words;
+        if (std::FILE *f = std::fopen(path.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            words.resize(size_t(std::ftell(f)) / 4);
+            std::fseek(f, 0, SEEK_SET);
+            if (std::fread(words.data(), 4, words.size(), f) != words.size())
+                words.clear();
+            std::fclose(f);
+        }
+        return words;
+    };
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                           VK_COLOR_COMPONENT_A_BIT;
+    std::vector<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind("vs-", 0) == 0 && entry.path().extension() == ".spv")
+            names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto &name : names) {
+        Impl::Shader vs;
+        vs.world = true;
+        vs.stride = sizeof(Native::WorldVertex);
+        for (uint32_t location = 0; location < 15; ++location)
+            vs.attributes.push_back({location, 0, VK_FORMAT_R32G32B32A32_SFLOAT, location * 16});
+        const auto words = load(std::string(directory) + "/" + name);
+        Impl::Shader fs;
+        fs.world = true;
+        const auto fsWords = load(std::string(directory) + "/fs-" + name.substr(3));
+        std::string result;
+        try {
+            vs.module = renderer.createModule(words);
+            vs.entry = "rasterMain";
+            if (!fsWords.empty()) {
+                fs.module = renderer.createModule(fsWords);
+                fs.entry = "pixelMain";
+            }
+            auto made = renderer.createPipeline(vs, fsWords.empty() ? nullptr : &fs, renderer.worldLayout,
+                                                VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blend, false);
+            vkDestroyPipeline(renderer.device, made, nullptr);
+            result = "PASS";
+        } catch (const std::exception &error) {
+            result = std::string("FAIL ") + error.what();
+        }
+        std::fprintf(stderr, "[SpirvTest] %s%s: %s\n", name.c_str(), fsWords.empty() ? "" : " (+fs)", result.c_str());
+    }
+    std::fprintf(stderr, "[SpirvTest] done files=%zu\n", names.size());
 }
 uint32_t EnginePreviewVulkan::validateShaders() {
     Impl renderer(nullptr, 64, 64, 1, MetalDisplayPrecision::Compatibility8);

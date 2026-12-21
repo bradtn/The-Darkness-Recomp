@@ -82,5 +82,8 @@ class EnginePreviewVulkan {
     // Compile every native material wrapper and the original vertex
     // permutations on this GPU. Returns the number of compiled programs.
     static uint32_t validateShaders();
+    // Diagnostics: build a world pipeline from every vs-*.spv (optionally with
+    // the fs-*.spv of the same suffix) in a directory and log PASS/FAIL per file.
+    static void testSpirvDirectory(const char *directory);
 };
 } // namespace DarkRecomp

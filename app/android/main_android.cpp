@@ -714,7 +714,9 @@ void rumbleTick() {
     std::puts(red ? "[VulkanSmoke] PASS: Vulkan pipeline rendered and read back a red quad."
                   : "[VulkanSmoke] FAIL: expected a red center pixel.");
     bool ok = red;
-    if (shaders) {
+    if (const char *dir = std::getenv("DARK_VULKAN_SPIRV_TEST"); dir && *dir) {
+        EnginePreviewVulkan::testSpirvDirectory(dir);
+    } else if (shaders) {
         const auto start = std::chrono::steady_clock::now();
         try {
             if (!std::getenv("DARK_VULKAN_DUMP_DIR") && state.app && state.app->activity->externalDataPath)
