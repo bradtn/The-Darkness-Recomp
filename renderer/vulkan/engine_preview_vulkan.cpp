@@ -636,6 +636,11 @@ struct GpuImage {
     VkPipelineStageFlags stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkAccessFlags access = 0;
     bool written = false;
+    // A full clear not yet recorded: the next pass on layer 0 folds it into its
+    // load op (free on tiled GPUs); any other use records it first.
+    bool clearPending = false;
+    VkAttachmentLoadOp pendingDepthLoad = VK_ATTACHMENT_LOAD_OP_LOAD, pendingStencilLoad = VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkClearValue pendingClear{};
     size_t allocatedBytes = 0;
     GpuImage() = default;
     GpuImage(const GpuImage &) = delete;
@@ -906,7 +911,9 @@ struct EnginePreviewVulkan::Impl {
     MetalQueryInfo queryCounters;
     // Why render passes restart: each restart stores and reloads the
     // attachments on a tiled GPU.
-    struct PassBreaks { uint64_t barrier = 0, target = 0, query = 0, reopen = 0; } passBreaks;
+    struct PassBreaks { uint64_t barrier = 0, target = 0, query = 0, reopen = 0, foldedClears = 0, flushedClears = 0, inPassClears = 0; } passBreaks;
+    bool attachingForPass = false; // openPass is transitioning its own attachments.
+    std::vector<ImagePtr> pendingClears; // Images with clearPending, flushed at submit.
     MetalDisplayPrecisionInfo displayPrecisionCounters;
     std::set<std::string> rejectionReports;
 
@@ -1607,6 +1614,8 @@ struct EnginePreviewVulkan::Impl {
     // same layout need none; layout changes and any write hazard need one.
     void transition(GpuImage &image, VkImageLayout layout, VkPipelineStageFlags stages, VkAccessFlags access,
                     bool write) {
+        if (image.clearPending && !attachingForPass)
+            flushClear(image);
         if (image.layout == layout && !image.written && !write) {
             image.stages |= stages;
             image.access |= access;
@@ -1649,6 +1658,15 @@ struct EnginePreviewVulkan::Impl {
         VkRenderingAttachmentInfo stencilInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
         VkExtent2D extent{UINT32_MAX, UINT32_MAX};
+        // Pending clears fold into this pass only on layer 0; otherwise record them now.
+        for (const auto *a : {&color, &depth})
+            if (a->image && a->image->clearPending && a->layer != 0)
+                flushClear(*a->image);
+        struct Attaching {
+            bool &flag;
+            explicit Attaching(bool &value) : flag(value) { flag = true; }
+            ~Attaching() { flag = false; }
+        } attaching(attachingForPass);
         if (color.image) {
             auto &image = *color.image;
             const auto layout = general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1659,6 +1677,12 @@ struct EnginePreviewVulkan::Impl {
             colorInfo.loadOp = color.load;
             colorInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             colorInfo.clearValue = color.clear;
+            if (image.clearPending) {
+                colorInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                colorInfo.clearValue = image.pendingClear;
+                image.clearPending = false;
+                ++passBreaks.foldedClears;
+            }
             info.colorAttachmentCount = 1;
             info.pColorAttachments = &colorInfo;
             extent = {std::min(extent.width, image.width), std::min(extent.height, image.height)};
@@ -1677,6 +1701,15 @@ struct EnginePreviewVulkan::Impl {
             depthInfo.clearValue = depth.clear;
             stencilInfo = depthInfo;
             stencilInfo.loadOp = stencilLoad;
+            if (image.clearPending) {
+                if (image.pendingDepthLoad == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                    depthInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                if (image.pendingStencilLoad == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                    stencilInfo.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                depthInfo.clearValue = stencilInfo.clearValue = image.pendingClear;
+                image.clearPending = false;
+                ++passBreaks.foldedClears;
+            }
             info.pDepthAttachment = &depthInfo;
             info.pStencilAttachment = &stencilInfo;
             extent = {std::min(extent.width, image.width), std::min(extent.height, image.height)};
@@ -1718,6 +1751,38 @@ struct EnginePreviewVulkan::Impl {
         vkCmdEndQuery(current->command, current->occlusion, pass.querySlot);
         pass.query = false;
     }
+    // Record a deferred full clear as its own pass (the image is about to be
+    // read, copied, or attached at another layer).
+    void flushClear(GpuImage &image) {
+        if (!image.clearPending)
+            return;
+        ++passBreaks.flushedClears;
+        image.clearPending = false; // Before openPass, which would fold it again.
+        const ImagePtr *owner = nullptr;
+        for (const auto &p : pendingClears)
+            if (p.get() == &image)
+                owner = &p;
+        if (!owner)
+            return;
+        const ImagePtr keep = *owner;
+        Attachment attachment{keep, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, image.pendingClear};
+        if (image.depth) {
+            attachment.load = image.pendingDepthLoad;
+            openPass({}, attachment, image.pendingStencilLoad);
+        } else
+            openPass(attachment, {});
+        endPass();
+    }
+    void flushAllClears() {
+        auto list = std::move(pendingClears);
+        pendingClears.clear();
+        for (auto &image : list)
+            if (image && image->clearPending) {
+                pendingClears.push_back(image); // flushClear looks the owner up here.
+                flushClear(*image);
+                pendingClears.clear();
+            }
+    }
     void endPass() {
         if (!pass.open)
             return;
@@ -1750,6 +1815,8 @@ struct EnginePreviewVulkan::Impl {
     }
 
     void submit(bool wait = true, const PresentRequest *present = nullptr) {
+        if (current)
+            flushAllClears();
         endPass();
         if (current) {
             auto &f = *current;
@@ -3260,7 +3327,6 @@ return color;
             if (!c.targets[slot] || !(depth ? c.flags & 48 : c.flags & 1))
                 continue;
             auto &s = surface(c.surfaceKey(slot), c.viewport[0] + c.viewport[2], c.viewport[1] + c.viewport[3], depth);
-            endPass();
             auto rectangle = c.rectangle.value_or(std::array<int32_t, 4>{0, 0, int32_t(s.width), int32_t(s.height)});
             for (unsigned i = 0; i < 4; ++i)
                 rectangle[i] = std::clamp(rectangle[i], 0, int32_t(i % 2 ? s.height : s.width));
@@ -3271,19 +3337,52 @@ return color;
                 invalidateBlurRect(s.logicalBlurRegion, {uint32_t(rectangle[0]), uint32_t(rectangle[1]),
                                                          uint32_t(rectangle[2]), uint32_t(rectangle[3])});
             const bool full = rectangle == std::array<int32_t, 4>{0, 0, int32_t(s.width), int32_t(s.height)};
-            if (full) {
-                // The physical surface may exceed the logical extent only by
-                // growth, which Metal clears in full here as well.
-                Attachment attachment{s.texture, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, {}};
+            // Into the open pass: no break, whatever the rectangle.
+            if (pass.open && pass.layer == 0 && (depth ? pass.depth == s.texture : pass.color == s.texture)) {
+                VkClearAttachment attachment{};
                 if (depth) {
-                    attachment.load = (c.flags & 16) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-                    attachment.clear.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), c.stencil};
-                    openPass({}, attachment, (c.flags & 32) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
+                    attachment.aspectMask = ((c.flags & 16) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                            ((c.flags & 32) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+                    attachment.clearValue.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), c.stencil};
                 } else {
-                    attachment.clear.color = {{c.color[0], c.color[1], c.color[2], c.color[3]}};
-                    openPass(attachment, {});
+                    attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    attachment.clearValue.color = {{c.color[0], c.color[1], c.color[2], c.color[3]}};
                 }
-                endPass();
+                VkClearRect area{};
+                const auto x = std::min(uint32_t(rectangle[0]) * scale, pass.extent.width),
+                           y = std::min(uint32_t(rectangle[1]) * scale, pass.extent.height);
+                const auto right = full ? pass.extent.width : std::min(uint32_t(rectangle[2]) * scale, pass.extent.width),
+                           bottom = full ? pass.extent.height : std::min(uint32_t(rectangle[3]) * scale, pass.extent.height);
+                if (right > x && bottom > y) {
+                    area.rect = rect(x, y, right - x, bottom - y);
+                    area.layerCount = 1;
+                    vkCmdClearAttachments(current->command, 1, &attachment, 1, &area);
+                    ++passBreaks.inPassClears;
+                }
+                continue;
+            }
+            if (full) {
+                // Deferred: the next pass on this surface clears as it loads.
+                auto &image = *s.texture;
+                if (!image.clearPending) {
+                    image.pendingDepthLoad = image.pendingStencilLoad = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    image.pendingClear = {};
+                }
+                if (depth) {
+                    if (c.flags & 16) {
+                        image.pendingDepthLoad = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        image.pendingClear.depthStencil.depth = std::clamp(c.depth, 0.0f, 1.0f);
+                    }
+                    if (c.flags & 32) {
+                        image.pendingStencilLoad = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        image.pendingClear.depthStencil.stencil = c.stencil;
+                    }
+                } else
+                    image.pendingClear.color = {{c.color[0], c.color[1], c.color[2], c.color[3]}};
+                if (!image.clearPending) {
+                    image.clearPending = true;
+                    pendingClears.push_back(s.texture);
+                }
                 continue;
             }
             const auto retainedQuery = activeQuery;
@@ -3846,7 +3945,7 @@ return color;
                      "constantSkips=%llu textureBinds=%llu stateBindings=%llu renderPasses=%llu querySegments=%llu "
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
-                     "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu\n",
+                     "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -3858,7 +3957,9 @@ return color;
                      (unsigned long long)allocator.blockBytes, (unsigned long long)allocator.dedicatedCount,
                      vertices.size(), indices.size(), (unsigned long long)transientUploads,
                      (unsigned long long)passBreaks.barrier, (unsigned long long)passBreaks.target,
-                     (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen);
+                     (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
+                     (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
+                     (unsigned long long)passBreaks.inPassClears);
     }
 };
 
