@@ -1840,6 +1840,11 @@ struct EnginePreviewVulkan::Impl {
                 pendingClears.clear();
             }
     }
+    const bool mergeDepthOnlyDraws = [] {
+        const char *value = std::getenv("DARK_VULKAN_MERGE_DEPTH_ONLY");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    uint64_t mergedDepthOnlyDraws = 0;
     static constexpr uint32_t passProfileLimit = 256;
     const bool passProfile = [] {
         const char *value = std::getenv("DARK_VULKAN_PASS_PROFILE");
@@ -3224,8 +3229,19 @@ return color;
                 }
         ImagePtr color = hasColor ? surface(draw.surfaceKey(0), w, h, false).texture : nullptr;
         ImagePtr depth = draw.targets[4] ? surface(draw.surfaceKey(4), w, h, true).texture : nullptr;
+        // A depth-only draw on the open pass's depth buffer joins that pass
+        // with color writes off, instead of ending it. Each pass switch on a
+        // tiled GPU stores and reloads the full color and depth attachments;
+        // the game alternates the two ~20 times a frame.
+        bool unusedColor = false;
+        if (!color && depth && mergeDepthOnlyDraws && pass.open && pass.depth == depth && pass.color &&
+            pass.layer == 0 && !pass.general) {
+            color = pass.color;
+            unusedColor = true;
+            ++mergedDepthOnlyDraws;
+        }
         const auto &p = pipeline(vs, fs, color ? color->format : VK_FORMAT_UNDEFINED,
-                                 depth ? depth->format : VK_FORMAT_UNDEFINED, flags, a);
+                                 depth ? depth->format : VK_FORMAT_UNDEFINED, flags, a, false, unusedColor);
         const uint32_t requiredTextures = p.textures, requiredCubes = p.cubes;
         struct ColorLookup {
             float inverseScale;
@@ -4149,7 +4165,7 @@ return color;
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
                      "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
-                     "resourceSetReuses=%llu\n",
+                     "resourceSetReuses=%llu mergedDepthOnly=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -4163,7 +4179,7 @@ return color;
                      (unsigned long long)passBreaks.barrier, (unsigned long long)passBreaks.target,
                      (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
-                     (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses);
+                     (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws);
     }
 };
 
