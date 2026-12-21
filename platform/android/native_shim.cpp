@@ -243,7 +243,14 @@ std::filesystem::path scratchDirectory() {
 #endif
 }
 std::mutex resourceMutex;
+// Thread start and suspend/resume only (rare). Object waits use Waiter below:
+// one broadcast per SetEvent woke every waiting guest thread in the process.
 std::condition_variable resourceChanged;
+// A blocked WaitForMultipleObjectsEx call, registered on each object it waits
+// for (and on its own thread for APCs). Guarded by resourceMutex.
+struct Waiter {
+    std::condition_variable cv;
+};
 struct Resource {
     enum class Kind { Event, Semaphore, Mutex, Thread, File, Timer } kind = Kind::Event;
     bool manual = false, signaled = false, complete = false, started = false, signalSuspended = false;
@@ -264,6 +271,11 @@ struct Resource {
     Clock::time_point due = Clock::time_point::max();
     LONG period = 0;
     std::deque<std::pair<PAPCFUNC, ULONG_PTR>> apcs;
+    std::vector<Waiter *> waiters; // Guarded by resourceMutex.
+    void wake() {
+        for (auto *waiter : waiters)
+            waiter->cv.notify_one();
+    }
     // ANDROID: thread_suspend/thread_resume stand-in. The target parks inside
     // a signal handler on resumeGate and acknowledges on suspendAck.
     sem_t suspendAck{}, resumeGate{};
@@ -575,8 +587,8 @@ BOOL SetEvent(HANDLE h) {
     {
         std::lock_guard lock(resourceMutex);
         r->signaled = true;
+        r->wake();
     }
-    resourceChanged.notify_all();
     return TRUE;
 }
 BOOL ResetEvent(HANDLE h) {
@@ -609,8 +621,8 @@ BOOL ReleaseSemaphore(HANDLE h, LONG count, LONG *previous) {
         if (previous)
             *previous = LONG(r->count);
         r->count += count;
+        r->wake();
     }
-    resourceChanged.notify_all();
     return TRUE;
 }
 HANDLE CreateMutexW(void *, BOOL owned, const wchar_t *name) {
@@ -658,9 +670,9 @@ BOOL ReleaseMutex(HANDLE h) {
             r->owner = 0;
             if (r->fd >= 0)
                 flock(r->fd, LOCK_UN);
+            r->wake();
         }
     }
-    resourceChanged.notify_all();
     return TRUE;
 }
 DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *objects, BOOL all, DWORD ms, BOOL alertable) {
@@ -677,10 +689,34 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *objects, BOOL all, DWO
         ms == INFINITE ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(ms);
     auto own = currentThreadResource();
     std::unique_lock lock(resourceMutex);
+    Waiter waiter;
+    bool registered = false;
+    // Unregister before the lock is released (it is held at every return).
+    struct Registration {
+        std::vector<std::shared_ptr<Resource>> &objects;
+        Resource &own;
+        Waiter &waiter;
+        bool &registered;
+        void remove() {
+            if (!registered)
+                return;
+            auto drop = [&](Resource &r) {
+                auto &list = r.waiters;
+                if (auto it = std::find(list.begin(), list.end(), &waiter); it != list.end())
+                    list.erase(it);
+            };
+            for (auto &r : objects)
+                drop(*r);
+            drop(own);
+            registered = false;
+        }
+        ~Registration() { remove(); }
+    } registration{rs, *own, waiter, registered};
     for (;;) {
         if (alertable && !own->apcs.empty()) {
             auto apcs = std::move(own->apcs);
             own->apcs.clear();
+            registration.remove();
             lock.unlock();
             for (auto [fn, arg] : apcs)
                 fn(arg);
@@ -711,10 +747,16 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *objects, BOOL all, DWO
             if (r->kind == Resource::Kind::Mutex && r->fd >= 0)
                 until = std::min(until, Clock::now() + std::chrono::milliseconds(2));
         }
+        if (!registered) {
+            for (auto &r : rs)
+                r->waiters.push_back(&waiter);
+            own->waiters.push_back(&waiter);
+            registered = true;
+        }
         if (until == Clock::time_point::max())
-            resourceChanged.wait(lock);
+            waiter.cv.wait(lock);
         else
-            resourceChanged.wait_until(lock, until);
+            waiter.cv.wait_until(lock, until);
     }
 }
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL a, DWORD t) {
@@ -778,8 +820,8 @@ HANDLE CreateThread(void *, size_t stack, LPTHREAD_START_ROUTINE entry, void *ar
                 std::lock_guard lock(resourceMutex);
                 s->r->exitCode = result;
                 s->r->complete = true;
+                s->r->wake();
             }
-            resourceChanged.notify_all();
             ownThread.reset();
             return nullptr;
         },
@@ -990,8 +1032,8 @@ DWORD QueueUserAPC(PAPCFUNC fn, HANDLE h, ULONG_PTR arg) {
     {
         std::lock_guard lock(resourceMutex);
         r->apcs.emplace_back(fn, arg);
+        r->wake();
     }
-    resourceChanged.notify_all();
     return 1;
 }
 namespace {
@@ -1061,8 +1103,8 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *due, LONG period, void *, v
         r->signaled = false;
         r->due = Clock::now() + std::chrono::nanoseconds(delay * 100);
         r->period = period;
+        r->wake();
     }
-    resourceChanged.notify_all();
     return TRUE;
 }
 BOOL CancelWaitableTimer(HANDLE h) {
@@ -2245,8 +2287,8 @@ NTSTATUS hostNtSetEvent(HANDLE h, LONG *previous) {
         if (previous)
             *previous = r->signaled;
         r->signaled = true;
+        r->wake();
     }
-    resourceChanged.notify_all();
     return 0;
 }
 ULONG hostRtlNtStatusToDosError(NTSTATUS status) {
