@@ -1694,16 +1694,29 @@ struct EnginePreviewVulkan::Impl {
         pass.extent = extent;
         pass.general = general;
         ++queryCounters.renderEncoders;
-        if (allowQuery && activeQuery != SIZE_MAX) {
-            if (querySlots >= querySlotLimit)
-                throw std::runtime_error("Vulkan occlusion query budget exceeded");
-            vkCmdBeginQuery(current->command, current->occlusion, querySlots,
-                            preciseOcclusion ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-            pass.querySlot = querySlots;
-            queries[activeQuery].segments.push_back(querySlots++);
-            ++queryCounters.segments;
-            pass.query = true;
-        }
+        if (allowQuery)
+            beginQuerySegment();
+    }
+    // Occlusion queries begin and end inside an open pass: Vulkan, unlike
+    // Metal encoders, needs no pass break, and on tiled GPUs each break
+    // stores and reloads the attachments.
+    void beginQuerySegment() {
+        if (!pass.open || pass.query || activeQuery == SIZE_MAX)
+            return;
+        if (querySlots >= querySlotLimit)
+            throw std::runtime_error("Vulkan occlusion query budget exceeded");
+        vkCmdBeginQuery(current->command, current->occlusion, querySlots,
+                        preciseOcclusion ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        pass.querySlot = querySlots;
+        queries[activeQuery].segments.push_back(querySlots++);
+        ++queryCounters.segments;
+        pass.query = true;
+    }
+    void endQuerySegment() {
+        if (!pass.open || !pass.query)
+            return;
+        vkCmdEndQuery(current->command, current->occlusion, pass.querySlot);
+        pass.query = false;
     }
     void endPass() {
         if (!pass.open)
@@ -1717,15 +1730,14 @@ struct EnginePreviewVulkan::Impl {
     // Metal begin(): reuse the open pass for the same attachments, else load.
     void begin(const ImagePtr &color, const ImagePtr &depth, bool general = false) {
         ensureCommand();
-        if (pass.open && pass.color == color && pass.depth == depth && pass.layer == 0 && pass.general == general &&
-            (activeQuery == SIZE_MAX ? !pass.query : pass.query))
+        if (pass.open && pass.color == color && pass.depth == depth && pass.layer == 0 && pass.general == general) {
+            if (activeQuery == SIZE_MAX)
+                endQuerySegment();
+            else
+                beginQuerySegment();
             return;
-        if (!pass.open)
-            ++passBreaks.reopen;
-        else if (pass.color == color && pass.depth == depth && pass.layer == 0 && pass.general == general)
-            ++passBreaks.query;
-        else
-            ++passBreaks.target;
+        }
+        ++(pass.open ? passBreaks.target : passBreaks.reopen);
         openPass({color, 0, VK_ATTACHMENT_LOAD_OP_LOAD, {}}, {depth, 0, VK_ATTACHMENT_LOAD_OP_LOAD, {}},
                  VK_ATTACHMENT_LOAD_OP_LOAD, general, true);
     }
@@ -3502,11 +3514,11 @@ return color;
                 if (mesh.worldQueryBegin) {
                     if (activeQuery != SIZE_MAX)
                         throw std::logic_error("Nested Vulkan visibility query");
-                    endPass();
+                    endQuerySegment();
                     queries.push_back({mesh.worldQuery, {}});
                     activeQuery = queries.size() - 1;
                 } else {
-                    endPass();
+                    endQuerySegment();
                     activeQuery = SIZE_MAX;
                 }
             } else if (mesh.worldClear)
