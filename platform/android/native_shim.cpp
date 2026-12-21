@@ -2088,7 +2088,7 @@ NTSTATUS hostNtCreateFile(HANDLE *out, ACCESS_MASK access, OBJECT_ATTRIBUTES *at
     }
     if (options & 1) {
         if (disposition != 1 && disposition != 4) {
-            if (mkdir(path.c_str(), 0700) && errno != EEXIST)
+            if (mkdir(path.c_str(), 0775) && errno != EEXIST)
                 return completeIo(io, ntError(errno));
         }
         f = O_RDONLY | O_DIRECTORY;
@@ -2109,8 +2109,9 @@ NTSTATUS hostNtCreateFile(HANDLE *out, ACCESS_MASK access, OBJECT_ATTRIBUTES *at
         }
     }
     NTSTATUS status;
-    auto r = pending.empty() ? openFile(path, access, sharing, f, 0600, options & 0x1000, status)
-                             : openFile(pending, access, sharing, (f & ~O_EXCL) | O_CREAT | O_TRUNC, 0600, false, status);
+    // Group/other readable: saves sit in Android/data, where adb and file tools reach them.
+    auto r = pending.empty() ? openFile(path, access, sharing, f, 0664, options & 0x1000, status)
+                             : openFile(pending, access, sharing, (f & ~O_EXCL) | O_CREAT | O_TRUNC, 0664, false, status);
     if (!r)
         return completeIo(io, status);
     r->commitPath = pending.empty() ? std::string() : path;

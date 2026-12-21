@@ -971,6 +971,7 @@ void start() {
 
 void android_main(android_app *app) {
     redirectStdioToLogcat();
+    umask(002); // Saves and logs in Android/data stay readable from adb and file tools.
     openSessionLog(app->activity->externalDataPath);
     std::puts("[Build] DarkRecomp native Android arm64 / Vulkan");
     state.app = app;
@@ -1056,6 +1057,12 @@ void android_main(android_app *app) {
                     fs::create_directories(saves, ec);
                     paths->saves = saves;
                 }
+                // Readable by adb and file tools, like the game folder the player copied in.
+                for (auto it = fs::recursive_directory_iterator(saves, ec); !ec && it != fs::recursive_directory_iterator();
+                     it.increment(ec))
+                    fs::permissions(it->path(), it->is_directory() ? fs::perms(0775) : fs::perms(0664),
+                                    fs::perm_options::add, ec);
+                fs::permissions(saves, fs::perms(0775), fs::perm_options::add, ec);
                 DarkAndroidSetSaveRoot(paths->saves.c_str(), (external / "save-pending").c_str());
             }
             Storage::SetSaveRootOverride(paths->saves);
