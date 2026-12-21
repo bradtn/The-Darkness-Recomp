@@ -1035,7 +1035,31 @@ void android_main(android_app *app) {
             game = *found;
             paths = resolveUserDataPaths(game, internal);
             prepareUserDataDirectory(*paths);
+            // Saves live in the app's external files folder (Android/data/<pkg>/files/saves),
+            // where players can back them up and repair them; older builds kept them in
+            // the private internal folder, so move those across once.
+            if (app->activity->externalDataPath && *app->activity->externalDataPath) {
+                const fs::path external = app->activity->externalDataPath;
+                const fs::path saves = external / "saves";
+                std::error_code ec;
+                if (!fs::exists(saves, ec) && fs::exists(paths->saves, ec) && !fs::is_empty(paths->saves, ec)) {
+                    fs::copy(paths->saves, saves, fs::copy_options::recursive, ec);
+                    if (ec) {
+                        std::printf("[Paths] could not move saves to %s: %s\n", saves.c_str(), ec.message().c_str());
+                        fs::remove_all(saves, ec);
+                    } else {
+                        fs::remove_all(paths->saves, ec);
+                        std::printf("[Paths] moved saves to %s\n", saves.c_str());
+                    }
+                }
+                if (!fs::exists(paths->saves, ec) || fs::is_empty(paths->saves, ec)) {
+                    fs::create_directories(saves, ec);
+                    paths->saves = saves;
+                }
+                DarkAndroidSetSaveRoot(paths->saves.c_str(), (external / "save-pending").c_str());
+            }
             Storage::SetSaveRootOverride(paths->saves);
+            std::printf("[Paths] saves=%s\n", paths->saves.c_str());
             std::printf("[Paths] data=%s\n", paths->root.c_str());
             graphics = loadGraphicsSettings(paths->settings);
         }

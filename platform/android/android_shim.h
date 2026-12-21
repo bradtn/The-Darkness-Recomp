@@ -38,6 +38,9 @@ bool DarkAndroidGetGamepadState(unsigned user, DarkAndroidGamepadState &state);
 void DarkAndroidSetRumbleCallback(void (*callback)(unsigned user, uint16_t low, uint16_t high));
 
 // Logging: logcat tag "DarkRecomp" on Android, stderr elsewhere.
+// Save files replaced under `saves` are written in `pending` (same file
+// system) and renamed into place on close. Clears unfinished pending files.
+void DarkAndroidSetSaveRoot(const char *saves, const char *pending);
 // Diagnostics: host waits blocked longer than a threshold (native_shim.cpp).
 struct DarkAndroidLongWait {
     int tid;

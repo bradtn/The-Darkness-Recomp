@@ -225,6 +225,7 @@ pid_t cachedThreadId() {
 // App-provided paths (android_shim.h). Set once before the runtime starts.
 std::mutex pathMutex;
 std::string modulePathOverride, dataDirectoryOverride;
+std::string saveRootPath, savePendingPath; // DarkAndroidSetSaveRoot
 std::filesystem::path scratchDirectory() {
     // ANDROID: std::filesystem::temp_directory_path() throws on Android when
     // TMPDIR is unset because /tmp does not exist. Prefer the app's data
@@ -292,7 +293,19 @@ struct Resource {
         sem_init(&resumeGate, 0, 0);
         semaphores = true;
     }
+    // Crash-safe save: writes go to this pending file's fd; closing the last
+    // handle syncs it and renames it over commitPath in one step.
+    std::string commitPath;
     ~Resource() {
+        if (fd >= 0 && !commitPath.empty()) {
+            const bool synced = fsync(fd) == 0;
+            close(fd);
+            fd = -1;
+            if (!synced || rename(path.c_str(), commitPath.c_str()) != 0) {
+                DarkAndroidLog("[Saves] could not commit '%s' (errno %d); previous file kept", commitPath.c_str(), errno);
+                unlink(path.c_str());
+            }
+        }
         if (fd >= 0)
             close(fd);
         if (deleteOnClose && !path.empty())
@@ -2080,10 +2093,27 @@ NTSTATUS hostNtCreateFile(HANDLE *out, ACCESS_MASK access, OBJECT_ATTRIBUTES *at
         }
         f = O_RDONLY | O_DIRECTORY;
     }
+    // A save file being replaced (create/overwrite) is written beside the
+    // saves folder and renamed over the old one when closed, so a crash or
+    // freeze mid-save leaves the previous save intact instead of a cut-off one.
+    std::string pending;
+    if (!(options & 1) && write && (f & O_TRUNC) && !(options & 0x1000)) {
+        std::lock_guard lock(pathMutex);
+        if (!saveRootPath.empty() && path.size() > saveRootPath.size() &&
+            path.compare(0, saveRootPath.size(), saveRootPath) == 0 && path[saveRootPath.size()] == '/') {
+            if (disposition == 4 && !existed)
+                return completeIo(io, NTSTATUS(0xc0000034u));
+            char name[40];
+            std::snprintf(name, sizeof name, "%016zx-%u", std::hash<std::string>{}(path), unsigned(cachedThreadId()));
+            pending = savePendingPath + "/" + name;
+        }
+    }
     NTSTATUS status;
-    auto r = openFile(path, access, sharing, f, 0600, options & 0x1000, status);
+    auto r = pending.empty() ? openFile(path, access, sharing, f, 0600, options & 0x1000, status)
+                             : openFile(pending, access, sharing, (f & ~O_EXCL) | O_CREAT | O_TRUNC, 0600, false, status);
     if (!r)
         return completeIo(io, status);
+    r->commitPath = pending.empty() ? std::string() : path;
     r->openOptions = options;
     *out = handle(r);
     return completeIo(io, 0, existed ? 1 : 2);
@@ -2676,4 +2706,17 @@ size_t DarkAndroidLongWaits(unsigned seconds, DarkAndroidLongWait *out, size_t c
         std::snprintf(entry.objects, sizeof entry.objects, "%s", text.c_str());
     }
     return found;
+}
+
+void DarkAndroidSetSaveRoot(const char *saves, const char *pending) {
+    std::error_code ec;
+    std::filesystem::create_directories(pending, ec);
+    // Anything left here is a save that never finished: the old file stands.
+    for (const auto &entry : std::filesystem::directory_iterator(pending, ec))
+        std::filesystem::remove(entry.path(), ec);
+    std::lock_guard lock(pathMutex);
+    saveRootPath = saves;
+    while (saveRootPath.size() > 1 && saveRootPath.back() == '/')
+        saveRootPath.pop_back();
+    savePendingPath = pending;
 }
