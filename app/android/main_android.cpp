@@ -77,6 +77,23 @@ namespace {
 constexpr const char *kTag = "DarkRecomp";
 
 // ---- Logging: the shared code writes to stdout/stderr, which Android drops.
+// Session log next to the game folder (Android/data/<package>/files/logs),
+// so a player can send it without adb. The previous session is kept too.
+std::atomic<FILE *> sessionLog{nullptr};
+std::atomic<size_t> sessionLogBytes{0};
+constexpr size_t kSessionLogLimit = size_t(64) << 20;
+void openSessionLog(const char *externalDataPath) {
+    if (!externalDataPath || sessionLog.load()) return;
+    const fs::path directory = fs::path(externalDataPath) / "logs";
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    fs::rename(directory / "darkrecomp.log", directory / "darkrecomp.previous.log", ec);
+    if (FILE *file = std::fopen((directory / "darkrecomp.log").c_str(), "w")) {
+        setvbuf(file, nullptr, _IOLBF, 0);
+        sessionLog.store(file);
+    }
+}
+
 void redirectStdioToLogcat() {
     static bool started = false;
     if (started) return;
@@ -100,7 +117,14 @@ void redirectStdioToLogcat() {
             for (ssize_t i = 0; i < n; ++i) {
                 // logcat truncates near 4 KiB; flush long lines in pieces.
                 if (buffer[i] == '\n' || line.size() >= 3800) {
-                    if (!line.empty()) __android_log_write(ANDROID_LOG_INFO, kTag, line.c_str());
+                    if (!line.empty()) {
+                        __android_log_write(ANDROID_LOG_INFO, kTag, line.c_str());
+                        if (FILE *file = sessionLog.load(std::memory_order_acquire);
+                            file && sessionLogBytes.fetch_add(line.size() + 1) < kSessionLogLimit) {
+                            std::fwrite(line.data(), 1, line.size(), file);
+                            std::fputc('\n', file);
+                        }
+                    }
                     line.clear();
                     if (buffer[i] == '\n') continue;
                 }
@@ -922,6 +946,7 @@ void start() {
 
 void android_main(android_app *app) {
     redirectStdioToLogcat();
+    openSessionLog(app->activity->externalDataPath);
     std::puts("[Build] DarkRecomp native Android arm64 / Vulkan");
     state.app = app;
     app->onAppCmd = onCommand;
