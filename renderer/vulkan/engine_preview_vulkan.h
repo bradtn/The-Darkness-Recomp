@@ -87,7 +87,17 @@ class EnginePreviewVulkan {
     static void setCacheDirectory(const std::filesystem::path &directory);
     // Translate every world program and compile representative pipelines so
     // play does not stall on first use; near-instant once the caches are warm.
-    void warmShaders();
+    struct ShaderWarmup {
+        uint32_t programs = 0, cachedPrograms = 0, pipelines = 0;
+        double translateSeconds = 0, pipelineSeconds = 0;
+    };
+    ShaderWarmup warmShaders();
+    struct ShaderCacheState {
+        size_t translations = 0;      // translated programs loaded from disk
+        bool pipelinesLoaded = false; // driver cache matched this GPU and driver
+        bool warm = false;            // both present: warm-up is near-instant
+    };
+    ShaderCacheState shaderCacheState() const;
     // Write the driver's pipeline cache if anything new was compiled.
     void savePipelineCache();
     // Diagnostics: build a world pipeline from every vs-*.spv (optionally with

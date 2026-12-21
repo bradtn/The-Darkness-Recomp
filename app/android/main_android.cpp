@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -108,7 +109,7 @@ void redirectStdioToLogcat() {
 // the activity's main looper. DarkActivity_onCreate (the manifest's
 // android.app.func_name) runs there and registers a pipe with that looper;
 // any thread posts a one-byte command to it.
-enum UiCommand : uint8_t { UiImmersive = 1, UiError, UiRumble, UiDevices };
+enum UiCommand : uint8_t { UiImmersive = 1, UiError, UiRumble, UiDevices, UiToast };
 struct UiState {
     ANativeActivity *activity = nullptr;
     int pipe[2] = {-1, -1};
@@ -116,6 +117,7 @@ struct UiState {
     std::string error;
     std::set<int32_t> pendingDevices;
     std::map<int32_t, int32_t> vendors; // device id -> USB vendor id
+    std::deque<std::pair<std::string, bool>> toasts; // text, long duration
     // Intent extras, read on the UI thread before android_main starts.
     std::string smoke, game, env;
 } ui;
@@ -199,6 +201,22 @@ void showError(JNIEnv *env, jobject activity, const std::string &message) {
     env->DeleteLocalRef(title);
     env->DeleteLocalRef(builder);
     env->DeleteLocalRef(builderClass);
+}
+
+void showToast(JNIEnv *env, jobject activity, const std::string &message, bool longDuration) {
+    jclass toastClass = env->FindClass("android/widget/Toast");
+    if (jniFailed(env, "Toast") || !toastClass) return;
+    jstring text = env->NewStringUTF(message.c_str());
+    jobject toast = env->CallStaticObjectMethod(toastClass,
+        env->GetStaticMethodID(toastClass, "makeText", "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"),
+        activity, text, jint(longDuration ? 1 : 0));
+    if (!jniFailed(env, "Toast.makeText") && toast) {
+        env->CallVoidMethod(toast, env->GetMethodID(toastClass, "show", "()V"));
+        jniFailed(env, "Toast.show");
+        env->DeleteLocalRef(toast);
+    }
+    env->DeleteLocalRef(text);
+    env->DeleteLocalRef(toastClass);
 }
 
 // The built-in Thor pad has no separate actuator; the device vibrator is it.
@@ -301,6 +319,15 @@ int uiCallback(int fd, int, void *) {
         case UiRumble:
             applyRumble(env, activity);
             break;
+        case UiToast: {
+            std::deque<std::pair<std::string, bool>> toasts;
+            {
+                std::lock_guard lock(ui.mutex);
+                toasts.swap(ui.toasts);
+            }
+            for (const auto &[text, longDuration] : toasts) showToast(env, activity, text, longDuration);
+            break;
+        }
         case UiDevices: {
             std::set<int32_t> pending;
             {
@@ -319,6 +346,16 @@ int uiCallback(int fd, int, void *) {
         }
     }
     return 1; // Keep the callback registered.
+}
+
+// A short notice over the game, like the shader cache messages.
+void toast(const std::string &message, bool longDuration = false) {
+    std::printf("[Toast] %s\n", message.c_str());
+    {
+        std::lock_guard lock(ui.mutex);
+        ui.toasts.emplace_back(message, longDuration);
+    }
+    postUi(UiToast);
 }
 
 void reportError(const std::string &message) {
@@ -851,7 +888,22 @@ void android_main(android_app *app) {
         // First launch on a GPU/driver: translate every shader and compile the
         // driver programs up front (several seconds, once). Later launches load
         // both from the shader cache.
-        if (!envFlagSet("DARK_SKIP_SHADER_WARMUP")) renderer.warmShaders();
+        if (!envFlagSet("DARK_SKIP_SHADER_WARMUP")) {
+            const auto cache = renderer.shaderCacheState();
+            if (!cache.warm)
+                toast(cache.translations ? "Building shaders for this GPU driver (one time)..."
+                                         : "Building shader cache (first launch, about 10 seconds)...",
+                      true);
+            const auto warm = renderer.warmShaders();
+            char text[160];
+            if (cache.warm)
+                std::snprintf(text, sizeof text, "Loaded %u cached shaders (%.1f s)", warm.programs,
+                              warm.translateSeconds + warm.pipelineSeconds);
+            else
+                std::snprintf(text, sizeof text, "Shader cache ready: %u shaders in %.1f s", warm.programs,
+                              warm.translateSeconds + warm.pipelineSeconds);
+            toast(text);
+        }
 
         initializeGameLanguageSetting(loadGameLanguage(paths->settings));
         setFieldOfViewSetting(loadFieldOfView(paths->settings));

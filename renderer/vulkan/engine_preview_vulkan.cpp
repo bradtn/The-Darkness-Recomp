@@ -109,6 +109,10 @@ class TranslationCache {
         }
         std::fprintf(stderr, "[VulkanCache] translations loaded=%zu file=%s\n", entries.size(), path.c_str());
     }
+    size_t size() const {
+        std::lock_guard lock(mutex);
+        return entries.size();
+    }
     bool find(uint64_t key, Vulkan::TranslatedShader &out) const {
         std::lock_guard lock(mutex);
         const auto it = entries.find(key);
@@ -4083,7 +4087,14 @@ void EnginePreviewVulkan::setCacheDirectory(const std::filesystem::path &directo
 void EnginePreviewVulkan::savePipelineCache() {
     impl_->savePipelineCache();
 }
-void EnginePreviewVulkan::warmShaders() {
+EnginePreviewVulkan::ShaderCacheState EnginePreviewVulkan::shaderCacheState() const {
+    ShaderCacheState state;
+    state.translations = impl_->translationCache.size();
+    state.pipelinesLoaded = impl_->savedPipelineCacheBytes > 0;
+    state.warm = state.translations > 0 && state.pipelinesLoaded;
+    return state;
+}
+EnginePreviewVulkan::ShaderWarmup EnginePreviewVulkan::warmShaders() {
     const auto start = std::chrono::steady_clock::now();
     const auto translatedBefore = impl_->shaderCompiles, hitsBefore = impl_->translationHits;
     impl_->enumerateWorldShaders();
@@ -4097,6 +4108,13 @@ void EnginePreviewVulkan::warmShaders() {
                  (unsigned long long)(impl_->translationHits - hitsBefore), seconds(start, translated),
                  (unsigned long long)impl_->pipelineCompiles, seconds(translated, done));
     impl_->savePipelineCache();
+    ShaderWarmup result;
+    result.programs = uint32_t(impl_->shaderCompiles - translatedBefore);
+    result.cachedPrograms = uint32_t(impl_->translationHits - hitsBefore);
+    result.pipelines = uint32_t(impl_->pipelineCompiles);
+    result.translateSeconds = seconds(start, translated);
+    result.pipelineSeconds = seconds(translated, done);
+    return result;
 }
 uint32_t EnginePreviewVulkan::validateShaders() {
     Impl renderer(nullptr, 64, 64, 1, MetalDisplayPrecision::Compatibility8);
