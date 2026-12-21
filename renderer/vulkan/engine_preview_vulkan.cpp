@@ -3723,6 +3723,60 @@ uint32_t EnginePreviewVulkan::validateShaders() {
     for (auto mask : liveMasks)
         renderer.vertexShader(Native::WorldVertexOptions{}, 0, mask);
     std::fprintf(stderr, "[VulkanShaders] unique live varying masks=%zu\n", liveMasks.size());
+    // Pipelines: the driver compiles the final program here, so a shader that
+    // translates cleanly can still fail. Build one world pipeline per fragment
+    // permutation on the game's own target formats and probe the first failure.
+    if (envFlag("DARK_VULKAN_PIPELINE_TEST", true)) {
+        VkPipelineColorBlendAttachmentState opaque{};
+        opaque.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                                VK_COLOR_COMPONENT_A_BIT;
+        auto blended = opaque;
+        blended.blendEnable = VK_TRUE;
+        blended.colorBlendOp = blended.alphaBlendOp = VK_BLEND_OP_ADD;
+        blended.srcColorBlendFactor = blended.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blended.dstColorBlendFactor = blended.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        auto attempt = [&](const Impl::Shader &vs, const Impl::Shader *fs, VkFormat color, VkFormat depth,
+                           const VkPipelineColorBlendAttachmentState &blend) {
+            try {
+                auto made = renderer.createPipeline(vs, fs, renderer.worldLayout, color, depth, blend, false);
+                vkDestroyPipeline(renderer.device, made, nullptr);
+                return true;
+            } catch (const std::exception &) {
+                return false;
+            }
+        };
+        unsigned tested = 0, failed = 0;
+        bool probed = false;
+        std::vector<std::string> failures;
+        for (auto &[key, fragment] : renderer.fragmentShaders) {
+            auto &vs = renderer.vertexShader(Native::WorldVertexOptions{}, 0, fragment.varyingMask);
+            ++tested;
+            if (attempt(vs, &fragment, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended))
+                continue;
+            ++failed;
+            failures.push_back(fragment.label);
+            if (probed)
+                continue;
+            probed = true;
+            auto &plainVs = renderer.vertexShader(Native::WorldVertexOptions{}, 0);
+            std::fprintf(stderr,
+                         "[VulkanPipelineProbe] %s: noDepth=%d rgba8=%d opaque=%d vertexOnly=%d fullVaryings=%d "
+                         "rgba8NoDepthOpaque=%d\n",
+                         fragment.label.c_str(),
+                         int(attempt(vs, &fragment, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_UNDEFINED, blended)),
+                         int(attempt(vs, &fragment, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT, blended)),
+                         int(attempt(vs, &fragment, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, opaque)),
+                         int(attempt(vs, nullptr, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, blended)),
+                         int(attempt(plainVs, &fragment, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                     blended)),
+                         int(attempt(vs, &fragment, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, opaque)));
+        }
+        std::sort(failures.begin(), failures.end());
+        std::string list;
+        for (size_t i = 0; i < failures.size() && i < 60; ++i)
+            list += (i ? " " : "") + failures[i];
+        std::fprintf(stderr, "[VulkanPipelines] tested=%u failed=%u %s\n", tested, failed, list.c_str());
+    }
     std::fprintf(stderr, "[VulkanShaders] validated fragments=%zu vertexPermutations=%zu nativeCompilations=%llu\n",
                  renderer.fragmentShaders.size(), renderer.vertexShaders.size(),
                  (unsigned long long)renderer.shaderCompiles);
