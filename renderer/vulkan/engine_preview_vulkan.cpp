@@ -1048,7 +1048,28 @@ struct EnginePreviewVulkan::Impl {
         info.pPushConstantRanges = &push;
         check(vkCreatePipelineLayout(device, &info, nullptr, &nativeLayout), "Create Vulkan native layout");
     }
-    VkShaderModule createModule(const std::vector<uint32_t> &words) {
+    // Debug names carry no semantics, but Adreno's compiler (Adreno 840, driver
+    // 0842.19) fails pipeline creation with VK_ERROR_UNKNOWN when a vertex input
+    // that reaches a varying is named like glslang's HLSL flattening, e.g.
+    // "input.tex[0]". Reflection reads the names before this, so drop
+    // OpName/OpMemberName from every module handed to the driver.
+    static std::vector<uint32_t> stripDebugNames(const std::vector<uint32_t> &words) {
+        if (words.size() < 5)
+            return words;
+        std::vector<uint32_t> out(words.begin(), words.begin() + 5);
+        out.reserve(words.size());
+        for (size_t i = 5; i < words.size();) {
+            const uint32_t count = words[i] >> 16, opcode = words[i] & 0xffff;
+            if (!count || i + count > words.size())
+                return words; // malformed: let the driver report it
+            if (opcode != 5 /* OpName */ && opcode != 6 /* OpMemberName */)
+                out.insert(out.end(), words.begin() + i, words.begin() + i + count);
+            i += count;
+        }
+        return out;
+    }
+    VkShaderModule createModule(const std::vector<uint32_t> &source) {
+        const auto words = stripDebugNames(source);
         VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         info.codeSize = words.size() * sizeof(uint32_t);
         info.pCode = words.data();
