@@ -17,11 +17,11 @@ port depends on: the translated game code compiles and runs correctly on AArch64
 | 0. Tooling runs on a Linux host (XEX decrypt, host profile override, `[android]` generator profile) | done |
 | 0. Patched XenonRecomp built on Linux x86-64 | done |
 | 0. Generator instruction regression suite cross-compiled for arm64 Android and run on an AYN Thor | done, 486 checks pass |
-| 1. Translation generated with the `android` profile and compiled for arm64 with the NDK | next |
-| 2. `platform/android`: POSIX/Linux stand-ins for the Windows APIs the runtime uses | next |
-| 3. XMA codec (pinned FFmpeg) cross-built for `aarch64-linux-android` | planned |
-| 4. `renderer/vulkan`: Vulkan 1.1 backend mirroring `renderer/metal` | planned, largest item |
-| 5. `app/android`: NativeActivity shell, game folder picker, gamepad, APK | planned |
+| 1. Translation generated with the `android` profile and compiled for arm64 with the NDK | done, 94 files, 0 errors |
+| 2. `platform/android`: POSIX/Linux stand-ins for the Windows APIs the runtime uses | done; headless `DarkRuntimeProbe` links |
+| 3. XMA codec (pinned FFmpeg) cross-built for `aarch64-linux-android` | done (part of `tools/build_android.sh`) |
+| 4. `renderer/vulkan`: Vulkan 1.1 backend mirroring `renderer/metal` | done, lavapipe pixel checks pass; Vulkan smoke test passes on the Thor (Adreno 740, BC textures native) |
+| 5. `app/android`: NativeActivity shell, gamepad, APK (`tools/android/package_apk.sh`, no Gradle) | written; first on-device run next |
 | 6. Bundled Turnip driver option for Adreno (as UnleashedRecomp-Android does) | later |
 
 ## Layout
@@ -87,8 +87,8 @@ The Vulkan backend implements the same class surface (`render`, `copyToDisplay`,
 - Shaders: the existing HLSL templates (`tools/compile_*_template.py`) go through
   glslang to SPIR-V directly. The Metal path's SPIRV-Cross MSL stage and its
   "contract-off helpers" lowering are not needed.
-- Textures: BC1/BC3 are not supported by Adreno; decode to RGBA8 on the CPU (as the
-  Metal path already can) or ETC2 transcode later.
+- Textures: Adreno 740 samples BC1/BC3 natively (checked on the Thor); keep the CPU RGBA8 decode (as the
+  Metal path already can) as the fallback for GPUs without BC support.
 - Depth/stencil: `D24S8` or `D32S8` by capability.
 - Present: `VK_KHR_android_surface` swapchain on the NativeActivity window, triple
   buffered, FIFO.
