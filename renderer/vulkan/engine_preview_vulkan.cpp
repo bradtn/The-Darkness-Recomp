@@ -4069,7 +4069,8 @@ return color;
             endPass();
         }
 #if defined(__ANDROID__)
-        drawShortcuts = !darkAndroidDrawShortcutsOff.load(std::memory_order_relaxed);
+        drawShortcuts = !darkAndroidDrawShortcutsOff.load(std::memory_order_relaxed) &&
+                        !darkAndroidOldPaths.load(std::memory_order_relaxed);
 #endif
         for (const auto &mesh : meshes) {
             // The draws were written by another core and span ~100 cache lines;
