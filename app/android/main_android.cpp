@@ -1268,8 +1268,13 @@ void android_main(android_app *app) {
                 static auto abNext = now + std::chrono::seconds(abSeconds);
                 if (now >= abNext) {
                     abNext = now + std::chrono::seconds(abSeconds);
-                    const bool old = !darkAndroidOldPaths.load(std::memory_order_relaxed);
-                    darkAndroidOldPaths.store(old, std::memory_order_relaxed);
+                    static bool abOld = false;
+                    const bool old = abOld = !abOld;
+                    static const bool phaseOnly = [] {
+                        const char *value = std::getenv("DARK_ANDROID_AB_ONLY");
+                        return value && std::strcmp(value, "phase") == 0;
+                    }();
+                    (phaseOnly ? darkAndroidPhaseLockOff : darkAndroidOldPaths).store(old, std::memory_order_relaxed);
                     const auto wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
                     std::printf("[AB] t=%.2f old=%u frames=%llu\n", wall, unsigned(old), static_cast<unsigned long long>(frames));
                     std::fflush(stdout);

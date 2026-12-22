@@ -4,3 +4,5 @@
 // both are measured in the same view and at the same temperature.
 #include <atomic>
 inline std::atomic<bool> darkAndroidOldPaths{false};
+// DARK_ANDROID_AB_ONLY=phase alternates just the present phase lock.
+inline std::atomic<bool> darkAndroidPhaseLockOff{false};

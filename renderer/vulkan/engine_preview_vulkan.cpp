@@ -915,6 +915,48 @@ struct EnginePreviewVulkan::Impl {
     PFN_vkGetRefreshCycleDurationGOOGLE getRefreshCycle = nullptr;
     uint64_t refreshNanoseconds = 0, lastDesiredPresent = 0, pacedPresents = 0, pacingResyncs = 0;
     uint32_t presentId = 0;
+    // The panel's refreshes drift against our grid. A request that lands on a
+    // refresh edge shows one refresh early or late at random, so steer requests
+    // to the middle of a refresh, measured from the latest actual present.
+    // DARK_ANDROID_PHASE_LOCK=0 disables it.
+    PFN_vkGetPastPresentationTimingGOOGLE getPastTiming = nullptr;
+    uint64_t lastActualPresent = 0, phaseSamples = 0;
+    int64_t lastPhaseError = 0;
+    void readPastPresents() {
+        if (!getPastTiming)
+            getPastTiming = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+                vkGetDeviceProcAddr(device, "vkGetPastPresentationTimingGOOGLE"));
+        if (!getPastTiming)
+            return;
+        std::array<VkPastPresentationTimingGOOGLE, 16> past{};
+        uint32_t count = uint32_t(past.size());
+        const auto result = getPastTiming(device, swapchain, &count, past.data());
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+            return;
+        for (uint32_t i = 0; i < count; ++i)
+            if (past[i].actualPresentTime > lastActualPresent) {
+                lastActualPresent = past[i].actualPresentTime;
+                ++phaseSamples;
+            }
+    }
+    uint64_t lockPhase(uint64_t desired, uint64_t now, bool restart) {
+        static const bool enabled = [] {
+            const char *value = std::getenv("DARK_ANDROID_PHASE_LOCK");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        // An actual present older than half a second says nothing useful.
+        if (!enabled || !lastActualPresent || lastActualPresent > desired || now > lastActualPresent + 500000000ull)
+            return desired;
+#if defined(__ANDROID__)
+        if (darkAndroidPhaseLockOff.load(std::memory_order_relaxed))
+            return desired;
+#endif
+        const int64_t refresh = int64_t(refreshNanoseconds);
+        const int64_t error = refresh / 2 - int64_t((desired - lastActualPresent) % refreshNanoseconds);
+        lastPhaseError = error;
+        const int64_t step = restart ? refresh : refresh / 32;
+        return uint64_t(int64_t(desired) + std::clamp(error, -step, step));
+    }
     uint64_t nextPresentTime() {
         const auto limit = frameSettings.frameRateLimit;
 #if defined(__ANDROID__)
@@ -935,12 +977,16 @@ struct EnginePreviewVulkan::Impl {
         clock_gettime(CLOCK_MONOTONIC, &clock);
         const uint64_t now = uint64_t(clock.tv_sec) * 1000000000ull + uint64_t(clock.tv_nsec);
         uint64_t desired = lastDesiredPresent + period;
+        bool restart = false;
         // Two periods ahead covers the GPU time of the frame being submitted.
         // Outside that window the grid restarts from now.
         if (!lastDesiredPresent || desired < now + period / 2 || desired > now + 3 * period) {
             desired = now + 2 * period;
             ++pacingResyncs;
+            restart = true;
         }
+        readPastPresents();
+        desired = lockPhase(desired, now, restart);
         lastDesiredPresent = desired;
         ++pacedPresents;
         return desired;
@@ -4339,7 +4385,7 @@ return color;
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
                      "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
-                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu pacing refreshNs=%llu paced=%llu resyncs=%llu mergeKinds stencil=%llu fragment=%llu size=%llu write=%llu query=%llu\n",
+                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu pacing refreshNs=%llu paced=%llu resyncs=%llu phase samples=%llu errorUs=%lld mergeKinds stencil=%llu fragment=%llu size=%llu write=%llu query=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -4355,7 +4401,8 @@ return color;
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
                      (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws,
                      (unsigned long long)lostQueries, (unsigned long long)refreshNanoseconds,
-                     (unsigned long long)pacedPresents, (unsigned long long)pacingResyncs, (unsigned long long)mergeKinds[0],
+                     (unsigned long long)pacedPresents, (unsigned long long)pacingResyncs, (unsigned long long)phaseSamples,
+                     (long long)(lastPhaseError / 1000), (unsigned long long)mergeKinds[0],
                      (unsigned long long)mergeKinds[1], (unsigned long long)mergeKinds[2],
                      (unsigned long long)mergeKinds[3], (unsigned long long)mergeKinds[4]);
     }
