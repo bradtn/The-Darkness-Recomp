@@ -53,25 +53,34 @@ public:
             return;
         }
         const int64_t target = 1000000000ll / fps;
-        if (threads_.empty() || ++frames_ >= 600) {
+        if (threads_.empty() || target != target_ || ++frames_ >= 600) {
             frames_ = 0;
             choose(target);
         }
         int64_t busiest = 0;
         for (auto &thread : threads_) {
-            const int64_t now = cpuTime(thread.tid);
-            if (now > 0 && thread.last > 0)
-                busiest = std::max(busiest, now - thread.last);
-            thread.last = now;
+            const int64_t time = cpuTime(thread.tid);
+            if (time > 0 && thread.last > 0)
+                busiest = std::max(busiest, time - thread.last);
+            thread.last = time;
         }
-        if (session_ && busiest > 0 && busiest < 10 * target)
-            report_(session_, busiest);
+        // CPU time leaves out waiting between threads, so a frame that finished
+        // late reports its whole duration: the clocks may not drop on a miss.
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t elapsed = std::chrono::nanoseconds(now - lastFrame_).count();
+        lastFrame_ = now;
+        const bool late = elapsed > target + target / 2;
+        lateFrames_ += late;
+        const int64_t actual = late ? std::max(busiest, elapsed) : busiest;
+        if (session_ && actual > 0 && actual < 10 * target)
+            report_(session_, actual);
         busyTotal_ += busiest;
         if (++reported_ % 300 == 0) {
-            std::printf("[PerfHint] session=%u threads=%zu targetUs=%lld busiestUs=%lld clamp=%d clampErrors=%u\n",
+            std::printf("[PerfHint] session=%u threads=%zu targetUs=%lld busiestUs=%lld late=%u clamp=%d clampErrors=%u\n",
                         unsigned(session_ != nullptr), threads_.size(), (long long)(target / 1000),
-                        (long long)(busyTotal_ / 300000), clamp_, clampErrors_);
+                        (long long)(busyTotal_ / 300000), lateFrames_, clamp_, clampErrors_);
             busyTotal_ = 0;
+            lateFrames_ = 0;
         }
     }
 
@@ -162,6 +171,7 @@ private:
     std::vector<Thread> threads_, seen_;
     int64_t target_ = 0, busyTotal_ = 0;
     uint64_t reported_ = 0;
-    unsigned frames_ = 0, clampErrors_ = 0;
+    std::chrono::steady_clock::time_point lastFrame_ = std::chrono::steady_clock::now();
+    unsigned frames_ = 0, clampErrors_ = 0, lateFrames_ = 0;
     int clamp_ = 0;
 };
