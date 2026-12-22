@@ -2,8 +2,9 @@
 // Android Dynamic Performance Framework hints. Each finished frame reports how
 // much CPU time the busiest thread needed against the frame period, so the
 // system can pick clocks for the work instead of ramping on load.
-// DARK_ANDROID_PERF_HINT=0 disables; DARK_ANDROID_UCLAMP_MAX=<1..1023> also
-// caps the scheduler utilization of the same threads (experiment, off).
+// Off by default: the Thor accepts the session but its clocks and power do not
+// change. DARK_ANDROID_PERF_HINT=1 enables. DARK_ANDROID_UCLAMP_MAX=<1..1023>
+// caps the threads' scheduler utilization, which the Thor's kernel refuses.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -23,7 +24,7 @@ public:
         const char *value = std::getenv("DARK_ANDROID_PERF_HINT");
         const char *clamp = std::getenv("DARK_ANDROID_UCLAMP_MAX");
         clamp_ = clamp ? std::clamp(std::atoi(clamp), 0, 1023) : 0;
-        if (value && value[0] == '0')
+        if (!value || value[0] != '1')
             return;
         if (void *library = dlopen("libandroid.so", RTLD_NOW)) { // API 33
             getManager_ = reinterpret_cast<GetManager>(dlsym(library, "APerformanceHint_getManager"));

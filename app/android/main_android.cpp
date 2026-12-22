@@ -33,6 +33,7 @@
 #include "android_shim.h"
 #include "platform/android/ab_switch.h"
 #include "platform/android/performance_hint.h"
+#include "platform/android/thread_placement.h"
 #include "Xinput.h"
 #include <android/asset_manager.h>
 #include <android/keycodes.h>
@@ -1256,6 +1257,8 @@ void android_main(android_app *app) {
             }
             const auto fps = graphicsSettings().frameRateLimit;
             if (frameCompleted) {
+                static DarkAndroidThreadPlacement placement;
+                placement.frame(!darkAndroidPlacementOff.load(std::memory_order_relaxed));
                 static DarkAndroidPerformanceHint performanceHint;
                 performanceHint.frame(fps, !darkAndroidPerformanceHintOff.load(std::memory_order_relaxed) &&
                                                !darkAndroidOldPaths.load(std::memory_order_relaxed));
@@ -1284,6 +1287,8 @@ void android_main(android_app *app) {
                             return darkAndroidDrawShortcutsOff;
                         if (value && std::strcmp(value, "hint") == 0)
                             return darkAndroidPerformanceHintOff;
+                        if (value && std::strcmp(value, "place") == 0)
+                            return darkAndroidPlacementOff;
                         return darkAndroidOldPaths;
                     }();
                     abSwitch.store(old, std::memory_order_relaxed);

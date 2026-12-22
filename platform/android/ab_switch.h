@@ -10,3 +10,5 @@ inline std::atomic<bool> darkAndroidPhaseLockOff{false};
 inline std::atomic<bool> darkAndroidDrawShortcutsOff{false};
 // DARK_ANDROID_AB_ONLY=hint alternates the system performance hints.
 inline std::atomic<bool> darkAndroidPerformanceHintOff{false};
+// DARK_ANDROID_AB_ONLY=place alternates the prime core placement.
+inline std::atomic<bool> darkAndroidPlacementOff{false};
