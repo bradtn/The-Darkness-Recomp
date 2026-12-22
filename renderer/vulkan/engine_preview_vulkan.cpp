@@ -1842,7 +1842,38 @@ struct EnginePreviewVulkan::Impl {
                 pendingClears.clear();
             }
     }
-    const int mergeDepthOnlyDraws = [] {
+    // DARK_VULKAN_COST_PROBE=1 rotates through reduced renders, 120 frames
+    // each, and logs the GPU time of every one. 0 normal, 1 merged with shader
+    // depth, 2 merged without it (shadows break), 3 stencil volumes and 4 color
+    // draws and 5 all world draws scissored to a few pixels.
+    static constexpr uint64_t probeFrames = 120, probePhases = 6;
+    const bool costProbe = [] {
+        const char *value = std::getenv("DARK_VULKAN_COST_PROBE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    unsigned probePhase = 0;
+    struct ProbeTotal {
+        double ms = 0;
+        uint64_t frames = 0;
+    };
+    std::array<ProbeTotal, probePhases> probeTotals{};
+    static unsigned probePhaseOf(uint64_t frame) { return unsigned(frame / probeFrames % probePhases); }
+    void recordProbe(uint64_t frame, double ms) {
+        const auto phase = probePhaseOf(frame);
+        const auto position = frame % probeFrames;
+        if (position >= 30 && ms >= 0) { // Skip the switch and the clock ramp.
+            probeTotals[phase].ms += ms;
+            ++probeTotals[phase].frames;
+        }
+        if (position != probeFrames - 1)
+            return;
+        const auto now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto &t = probeTotals[phase];
+        std::fprintf(stderr, "[CostProbe] t=%.1f phase=%u gpu=%.2fms frames=%llu\n", now, phase,
+                     t.frames ? t.ms / double(t.frames) : 0.0, (unsigned long long)t.frames);
+        probeTotals[phase] = {};
+    }
+    int mergeDepthOnlyDraws = [] {
         // Off by default: it broke textures and froze gameplay on the Thor.
         // 1 gives merged draws a constant fragment shader; 2 leaves the
         // pipeline without a fragment stage, as the broken build did; 3 also
@@ -2050,6 +2081,8 @@ struct EnginePreviewVulkan::Impl {
                         f.timing.gpuMilliseconds =
                             double(stamps[1] - stamps[0]) * properties.limits.timestampPeriod / 1e6;
                 }
+                if (costProbe)
+                    recordProbe(frameId, f.timing.gpuMilliseconds);
                 if (f.passStamps && !f.passRecords.empty())
                     collectPassProfile(f);
                 timing.completedFrameId = frameId;
@@ -3431,6 +3464,11 @@ return color;
                 return true;
             scissor = rect(left, top, right - left, bottom - top);
         }
+        if (probePhase >= 3) {
+            const bool volume = !hasColor && (flags & 0x4000);
+            if (probePhase == 5 || (probePhase == 3 ? volume : hasColor))
+                scissor.extent = {std::min(scissor.extent.width, 4u), std::min(scissor.extent.height, 4u)};
+        }
         if (clipMode == 2 && !ib.cullIndices) {
             const std::vector<uint32_t> expanded(g.indices->indices.begin(), g.indices->indices.end());
             ib.cullIndices = createBuffer(expanded.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
@@ -3858,6 +3896,10 @@ return color;
             ensureCommand();
             endPass();
             worldPresented = false;
+            if (costProbe) {
+                probePhase = probePhaseOf(frames + 1);
+                mergeDepthOnlyDraws = probePhase == 1 ? 3 : probePhase == 2 ? 1 : 0;
+            }
             frameSettings = Native::graphicsSettings();
             inspect = false;
             switch (Native::nativeInput().promptSource()) {
