@@ -801,6 +801,14 @@ struct EnginePreviewVulkan::Impl {
     };
     std::unordered_map<PipelineKey, Pipeline, PipelineHash> pipelines;
     std::unordered_map<std::array<uint8_t, 10>, VkSampler, ByteKeyHash> samplers;
+    struct SamplerMemo {
+        uint64_t low = 0;
+        uint16_t high = 0;
+        VkSampler state = VK_NULL_HANDLE;
+    };
+    std::array<SamplerMemo, 128> samplerMemo{};
+    // Read once per render() call; DARK_ANDROID_AB_ONLY=draw alternates it.
+    bool drawShortcuts = true;
     // Metal depth/stencil state objects become dynamic state on Vulkan 1.3.
     struct DepthState {
         VkBool32 write = VK_FALSE, stencil = VK_FALSE;
@@ -2767,8 +2775,19 @@ return color;
                                           source.minLevel,
                                           uint8_t(source.baseOnly ? source.minLevel : source.maxLevel),
                                           source.border};
-        if (auto it = samplers.find(key); it != samplers.end())
+        // A few dozen states cover the game: remember them by hash slot, so the
+        // sixteen lookups of a draw skip the byte hash and the map.
+        uint64_t low;
+        uint16_t high;
+        std::memcpy(&low, key.data(), 8);
+        std::memcpy(&high, key.data() + 8, 2);
+        auto &memo = samplerMemo[((low ^ (uint64_t(high) << 24)) * 0x9E3779B97F4A7C15ull) >> 57];
+        if (drawShortcuts && memo.state && memo.low == low && memo.high == high)
+            return memo.state;
+        if (auto it = samplers.find(key); it != samplers.end()) {
+            memo = {low, high, it->second};
             return it->second;
+        }
         VkSamplerCreateInfo d{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         d.minFilter = source.minLinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         d.magFilter = source.magLinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -2871,12 +2890,16 @@ return color;
         uploadImage(image, regions);
     }
     ImagePtr image(const std::shared_ptr<const ColorImage> &source) {
-        if (!source || !source->valid())
+        // A cached image passed the check when it was uploaded and is immutable;
+        // valid() walks every mip, a cache miss each, for every texture bind.
+        if (!source || (!drawShortcuts && !source->valid()))
             throw std::invalid_argument("Invalid immutable color image");
         if (auto it = images.find(source.get()); it != images.end()) {
             it->second.used = draws;
             return it->second.texture;
         }
+        if (!source->valid())
+            throw std::invalid_argument("Invalid immutable color image");
         while (!images.empty() && imageBytes + source->bytes() > imageBudget) {
             auto oldest = std::min_element(images.begin(), images.end(), [](const auto &a, const auto &b) {
                 return a.second.used < b.second.used;
@@ -3609,6 +3632,10 @@ return color;
         // after vkCmdBeginRendering would split it.
         ResourceKey resources;
         const auto fallbackSampler = sampler({}, true);
+        const bool surfaceFiltering = fs && (fragmentName.starts_with("XRShader_FP20_") ||
+                                             fragmentName.starts_with("XRShader_Decal") ||
+                                             fragmentName.starts_with("VBOp_FP20_") ||
+                                             fragmentName == "XRUtil_RenderSurface" || fragmentName == "TexEnvProj1");
         for (unsigned slot = 0; slot < 16; ++slot) {
             resources.views[slot] = black->view;
             resources.samplers[slot] = fallbackSampler;
@@ -3618,11 +3645,6 @@ return color;
             sampled(*selected);
             resources.views[slot] = selected->view;
             auto sampledState = effectiveSamplers[slot];
-            const bool surfaceFiltering = draw.fragmentName.starts_with("XRShader_FP20_") ||
-                                          draw.fragmentName.starts_with("XRShader_Decal") ||
-                                          draw.fragmentName.starts_with("VBOp_FP20_") ||
-                                          draw.fragmentName == "XRUtil_RenderSurface" ||
-                                          draw.fragmentName == "TexEnvProj1";
             if (surfaceFiltering && sampledState.valid && sampledState.minLinear && sampledState.magLinear &&
                 !sampledState.baseOnly && draw.textures[slot] && !(requiredCubes & (1u << slot)) &&
                 frameSettings.anisotropyLevels > 1)
@@ -4046,7 +4068,27 @@ return color;
             openPass(clearTarget, {});
             endPass();
         }
+#if defined(__ANDROID__)
+        drawShortcuts = !darkAndroidDrawShortcutsOff.load(std::memory_order_relaxed);
+#endif
         for (const auto &mesh : meshes) {
+            // The draws were written by another core and span ~100 cache lines;
+            // fetch the scattered fields early, the constant bank streams itself.
+            if (drawShortcuts && size_t(&mesh - meshes.data()) + 3 < meshes.size())
+                if (const auto *next = (&mesh)[3].world.get()) {
+                    __builtin_prefetch(next);
+                    __builtin_prefetch(&next->geometry);
+                    __builtin_prefetch(&next->options);
+                    __builtin_prefetch(&next->constants);
+                    __builtin_prefetch(&next->constants.references);
+                    __builtin_prefetch(next->attributes.data() + 64);
+                    __builtin_prefetch(&next->viewport);
+                    __builtin_prefetch(&next->fragmentName);
+                    __builtin_prefetch(&next->textureIds);
+                    __builtin_prefetch(next->textureObjects.data());
+                    __builtin_prefetch(next->samplers.data());
+                    __builtin_prefetch(next->textures.data());
+                }
             ensureCommand();
             if (mesh.displayGamma) {
                 if (!gamma || *gamma != *mesh.displayGamma) {

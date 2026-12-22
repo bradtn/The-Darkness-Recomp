@@ -31,7 +31,9 @@ namespace DarkRecomp::Native {
 namespace {
 constexpr uint32_t context = 0x82A69B00;
 constexpr std::array<uint8_t,27> sizes{0,4,8,12,16,2,4,6,8,2,4,6,8,6,4,4,4,4,4,4,2,4,8,2,4,6,8};
-std::atomic<uint64_t> observed{}, captured{}, rejected{}, submitted[5]{};
+std::atomic<uint64_t> observed{}, captured{}, rejected{};
+// Counted by the render thread; the others by the guest's. Own cache line.
+alignas(64) std::atomic<uint64_t> submitted[5]{};
 std::atomic<uint64_t> immediateCanonicalRecovered{}, immediateCanonicalRefused{};
 std::atomic<uint64_t> immediateCanonicalRecoveredTex1371{}, immediateCanonicalRecoveredTex1477{};
 std::atomic<unsigned> immediateCanonicalLog1371{}, immediateCanonicalLog1477{};
@@ -1467,7 +1469,7 @@ bool snapshotWorldResolve(uint8_t* base,uint32_t device,uint32_t flags,uint32_t 
     if(mip || face>=r.destination.faces)return false;
     output=r;return true;
 }
-void recordWorldSubmission(WorldMaterial m) { ++submitted[unsigned(m)]; }
+void recordWorldSubmission(WorldMaterial m) { submitted[unsigned(m)].fetch_add(1,std::memory_order_relaxed); }
 bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,
                         float depth,uint32_t stencil,WorldClear& output) noexcept {
     if (!device || uint64_t(device)+12452>0x100000000ull || !(flags&49) || !std::isfinite(depth)) return false;

@@ -6,3 +6,5 @@
 inline std::atomic<bool> darkAndroidOldPaths{false};
 // DARK_ANDROID_AB_ONLY=phase alternates just the present phase lock.
 inline std::atomic<bool> darkAndroidPhaseLockOff{false};
+// DARK_ANDROID_AB_ONLY=draw alternates just the per-draw lookup shortcuts.
+inline std::atomic<bool> darkAndroidDrawShortcutsOff{false};

@@ -1270,11 +1270,15 @@ void android_main(android_app *app) {
                     abNext = now + std::chrono::seconds(abSeconds);
                     static bool abOld = false;
                     const bool old = abOld = !abOld;
-                    static const bool phaseOnly = [] {
+                    static std::atomic<bool> &abSwitch = []() -> std::atomic<bool> & {
                         const char *value = std::getenv("DARK_ANDROID_AB_ONLY");
-                        return value && std::strcmp(value, "phase") == 0;
+                        if (value && std::strcmp(value, "phase") == 0)
+                            return darkAndroidPhaseLockOff;
+                        if (value && std::strcmp(value, "draw") == 0)
+                            return darkAndroidDrawShortcutsOff;
+                        return darkAndroidOldPaths;
                     }();
-                    (phaseOnly ? darkAndroidPhaseLockOff : darkAndroidOldPaths).store(old, std::memory_order_relaxed);
+                    abSwitch.store(old, std::memory_order_relaxed);
                     const auto wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
                     std::printf("[AB] t=%.2f old=%u frames=%llu\n", wall, unsigned(old), static_cast<unsigned long long>(frames));
                     std::fflush(stdout);
