@@ -6,6 +6,9 @@
 //   smoke=shaders  as smoke=1, then compile every shader permutation
 //   game=PATH      game directory (default.xex, Content, System)
 //   env=A=1;B=2    environment variables applied before anything starts
+// Clicking both sticks together saves the next frames to files/bugs: pictures
+// plus a .dkf capture. DARK_ANDROID_REPLAY=<file.dkf> plays one back in a loop
+// without the game (see runReplay).
 #include "runtime/native/runtime.h"
 #include "runtime/native/audio_driver.h"
 #include "runtime/native/developer_tools.h"
@@ -24,6 +27,7 @@
 #include "runtime/native/video_settings_menu.h"
 #include "renderer/engine/scene_work.h"
 #include "renderer/engine/simple_mesh.h"
+#include "renderer/engine/stored_geometry.h"
 #include "renderer/engine/world_mesh.h"
 #include "renderer/vulkan/engine_preview_vulkan.h"
 #include "app/windows/display_options.h"
@@ -31,6 +35,7 @@
 #include "app/windows/keyboard_settings.h"
 #include "app/windows/mouse_settings.h"
 #include "android_shim.h"
+#include "frame_capture.h"
 #include "platform/android/ab_switch.h"
 #include "platform/android/performance_hint.h"
 #include "platform/android/thread_placement.h"
@@ -51,10 +56,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <unwind.h>
 #include <csignal>
 #include <sys/syscall.h>
@@ -69,6 +76,8 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
+#include <utility>
 #include <unistd.h>
 #include <vector>
 
@@ -534,6 +543,7 @@ unsigned virtualKey(int32_t key) {
 }
 
 HWND inputWindow = nullptr;
+bool markBugRequested = false; // Both sticks clicked; android_main thread only.
 
 int32_t onInput(android_app *, AInputEvent *event) {
     const int32_t source = AInputEvent_getSource(event);
@@ -550,7 +560,10 @@ int32_t onInput(android_app *, AInputEvent *event) {
             return 1;
         }
         if (const uint16_t bit = gamepadButton(key, fromPad)) {
+            constexpr uint16_t sticks = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
+            const bool marked = (pad.keyButtons & sticks) == sticks;
             pad.keyButtons = down ? pad.keyButtons | bit : pad.keyButtons & ~bit;
+            if (!marked && (pad.keyButtons & sticks) == sticks) markBugRequested = true;
             noteDevice(device);
             publishGamepad();
             return 1;
@@ -823,6 +836,219 @@ void rumbleTick() {
     // Keep the activity alive so the dialog stays readable; leaving the app ends it.
     state.failed = true;
     for (;;) pollEvents(-1);
+}
+
+// Alternates the performance switches while running; see ab_switch.h.
+void abTick(std::chrono::steady_clock::time_point now, uint64_t frames) {
+    static const unsigned seconds = [] {
+        const char *value = std::getenv("DARK_ANDROID_AB");
+        return value ? unsigned(std::atoi(value)) : 0u;
+    }();
+    if (!seconds) return;
+    static auto next = now + std::chrono::seconds(seconds);
+    if (now < next) return;
+    next = now + std::chrono::seconds(seconds);
+    static std::atomic<bool> &abSwitch = []() -> std::atomic<bool> & {
+        const char *value = std::getenv("DARK_ANDROID_AB_ONLY");
+        const std::string only = value ? value : "";
+        if (only == "phase") return darkAndroidPhaseLockOff;
+        if (only == "draw") return darkAndroidDrawShortcutsOff;
+        if (only == "hint") return darkAndroidPerformanceHintOff;
+        if (only == "place") return darkAndroidPlacementOff;
+        return darkAndroidOldPaths;
+    }();
+    static bool old = false;
+    old = !old;
+    abSwitch.store(old, std::memory_order_relaxed);
+    const auto wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::printf("[AB] t=%.2f old=%u frames=%llu\n", wall, unsigned(old), static_cast<unsigned long long>(frames));
+    std::fflush(stdout);
+}
+
+// "Mark this bug": keeps a few consecutive frames as the renderer received
+// them, with a picture of each, so a flicker shows up as a difference.
+class BugMarker {
+    static constexpr size_t frameCount = 3;
+    static inline std::atomic<bool> writing{false};
+    bool active = false, inFrame = false;
+    fs::path stem;
+    std::vector<CapturedFrame> frames;
+
+public:
+    void request(const fs::path &directory) {
+        if (active) return;
+        if (writing) {
+            toast("Still saving the last one");
+            return;
+        }
+        std::error_code ec;
+        fs::create_directories(directory, ec);
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char name[40];
+        std::strftime(name, sizeof name, "bug-%Y%m%d-%H%M%S", &local);
+        stem = directory / name;
+        frames.clear();
+        active = true;
+        inFrame = false;
+    }
+    void before(const std::vector<SimpleMesh> &meshes, const PreviewFramePart &part) {
+        if (!active) return;
+        if (part.first) {
+            frames.emplace_back();
+            inFrame = true;
+        }
+        if (inFrame) frames.back().insert(frames.back().end(), meshes.begin(), meshes.end());
+    }
+    // After a finished frame. A failure loses the mark, never the game.
+    void after(EnginePreviewVulkan &renderer) {
+        if (!active || !inFrame) return;
+        inFrame = false;
+        try {
+            renderer.saveBmp(stem.string() + "-" + std::to_string(frames.size()) + ".bmp");
+        } catch (const std::exception &error) {
+            std::printf("[Bug] picture failed: %s\n", error.what());
+        }
+        if (frames.size() < frameCount) return;
+        active = false;
+        writing = true;
+        toast("Marking this spot...");
+        std::thread([path = fs::path(stem.string() + ".dkf"), saved = std::move(frames)]() mutable {
+            setpriority(PRIO_PROCESS, gettid(), 10);
+            try {
+                saveFrames(path, saved);
+                std::printf("[Bug] saved %s\n", path.c_str());
+                toast("Spot saved");
+            } catch (const std::exception &error) {
+                std::printf("[Bug] capture failed: %s\n", error.what());
+                std::error_code ec;
+                fs::remove(path, ec);
+                toast("Could not save this spot");
+            }
+            saved.clear();
+            writing = false;
+        }).detach();
+        frames.clear();
+    }
+};
+
+void listFrames(const fs::path &path, const std::vector<CapturedFrame> &frames) {
+    std::unique_ptr<FILE, int (*)(FILE *)> out(std::fopen(path.c_str(), "w"), std::fclose);
+    if (!out) return;
+    for (size_t f = 0; f < frames.size(); ++f)
+        for (size_t i = 0; i < frames[f].size(); ++i) {
+            const auto &mesh = frames[f][i];
+            std::fprintf(out.get(), "%zu %zu ", f + 1, i);
+            if (const auto *d = mesh.world.get()) {
+                std::fprintf(out.get(), "draw material=%u fragment=%s flags=%x vertices=%08x indices=%08x first=%u count=%u "
+                                        "color=%llx depth=%llx textures=",
+                             unsigned(d->material), d->fragmentName.c_str(), d->fragmentFlags,
+                             d->geometry.vertices ? d->geometry.vertices->address : 0,
+                             d->geometry.indices ? d->geometry.indices->address : 0, d->geometry.firstIndex,
+                             d->geometry.indexCount, static_cast<unsigned long long>(d->surfaceKey(0)),
+                             static_cast<unsigned long long>(d->surfaceKey(4)));
+                for (unsigned slot = 0; slot < 16; ++slot)
+                    if (d->textures[slot] || d->textureObjects[slot].object)
+                        std::fprintf(out.get(), "%u:%u%s,", slot, unsigned(d->textureIds[slot]), d->textures[slot] ? "" : "*");
+                std::fputs(" attributes=", out.get());
+                for (const auto byte : d->attributes) std::fprintf(out.get(), "%02x", byte);
+                std::fputc('\n', out.get());
+            } else
+                std::fprintf(out.get(), "%s\n",
+                             mesh.worldClear     ? "clear"
+                             : mesh.worldResolve ? "resolve"
+                             : mesh.worldPresent ? "present"
+                             : mesh.worldQuery   ? (mesh.worldQueryBegin ? "query begin" : "query end")
+                             : mesh.displayGamma ? "gamma"
+                             : mesh.video        ? "video"
+                                                 : "2d");
+        }
+}
+
+// Loops a capture without the game: the same view every time, for measuring
+// the renderer and for finding a wrong draw. Never returns.
+//   DARK_ANDROID_REPLAY=<file.dkf>
+//   DARK_ANDROID_REPLAY_FPS=<n>          pace; default the game's limit, 0 = uncapped
+//   DARK_ANDROID_REPLAY_SHOTS=1          save each frame's picture and the draw list, then exit
+//   DARK_ANDROID_REPLAY_SKIP=<a>-<b>     leave out world draws at these command numbers
+// DARK_ANDROID_AB works as in the game.
+[[noreturn]] void runReplay(const fs::path &path) {
+    auto &renderer = *state.renderer;
+    auto frames = loadFrames(path);
+    if (frames.empty()) throw std::runtime_error("The frame capture is empty.");
+    size_t commands = 0;
+    for (const auto &frame : frames) commands += frame.size();
+    std::printf("[Replay] %s frames=%zu commands=%zu\n", path.c_str(), frames.size(), commands);
+    const bool shots = envFlagSet("DARK_ANDROID_REPLAY_SHOTS");
+    if (shots) listFrames(path.string() + ".txt", frames);
+    unsigned skipFrom = 0, skipTo = 0;
+    if (const char *skip = std::getenv("DARK_ANDROID_REPLAY_SKIP"); skip && std::sscanf(skip, "%u-%u", &skipFrom, &skipTo) == 2)
+        for (auto &frame : frames)
+            for (size_t i = frame.size(); i-- > 0;)
+                if (i >= skipFrom && i <= skipTo && frame[i].world) frame.erase(frame.begin() + ptrdiff_t(i));
+    const char *pace = std::getenv("DARK_ANDROID_REPLAY_FPS");
+    const unsigned fps = pace ? unsigned(std::atoi(pace)) : graphicsSettings().frameRateLimit;
+    const auto threadSeconds = [] {
+        timespec value{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value);
+        return double(value.tv_sec) + double(value.tv_nsec) * 1e-9;
+    };
+    std::vector<MetalFrameTimings> completed;
+    auto reportStart = std::chrono::steady_clock::now(), nextFrame = reportStart;
+    uint64_t total = 0, counted = 0, gpuCount = 0;
+    double cpu = 0, gpu = 0;
+    bool old = false;
+    for (;;) {
+        const bool presenting = state.resumed && state.windowReady;
+        pollEvents(presenting ? 0 : 250);
+        if (!presenting) continue;
+        const size_t index = total % frames.size();
+        const double cpuStart = threadSeconds();
+        renderer.render(frames[index]);
+        renderer.copyToDisplay();
+        cpu += threadSeconds() - cpuStart;
+        ++total;
+        ++counted;
+        // Several passes first, so targets carried between frames settle.
+        if (shots && total > frames.size() * 10) {
+            renderer.saveBmp(path.string() + "-replay-" + std::to_string(index + 1) + ".bmp");
+            if (index + 1 == frames.size()) {
+                std::puts("[Replay] pictures saved");
+                shutdown(0);
+            }
+        }
+        renderer.takeCompletedTimings(completed);
+        for (const auto &timing : completed)
+            if (timing.gpuMilliseconds >= 0) {
+                gpu += timing.gpuMilliseconds;
+                ++gpuCount;
+            }
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - reportStart).count();
+        if (elapsed >= 5) {
+            std::printf("[Replay] old=%u fps=%.1f cpuMs=%.3f gpuMs=%.3f\n", unsigned(old), double(counted) / elapsed,
+                        cpu * 1000 / double(counted), gpuCount ? gpu / double(gpuCount) : -1);
+            std::fflush(stdout);
+            reportStart = now;
+            counted = gpuCount = 0;
+            cpu = gpu = 0;
+        }
+        abTick(now, total);
+        const bool nowOld = darkAndroidOldPaths || darkAndroidDrawShortcutsOff || darkAndroidPhaseLockOff ||
+                            darkAndroidPerformanceHintOff || darkAndroidPlacementOff;
+        if (nowOld != old) { // Never mix two phases in one report.
+            old = nowOld;
+            reportStart = now;
+            counted = gpuCount = 0;
+            cpu = gpu = 0;
+        }
+        if (fps) {
+            nextFrame += std::chrono::nanoseconds(1000000000 / fps);
+            if (nextFrame < now) nextFrame = now;
+            std::this_thread::sleep_until(nextFrame);
+        }
+    }
 }
 
 [[noreturn]] void runSmoke(bool shaders) {
@@ -1131,6 +1357,7 @@ void android_main(android_app *app) {
             throw std::runtime_error("Guest render dimensions must fit within 4096x4096.");
         std::printf("[Display] guest=%ux%u fpsLimit=%u vsync=%u\n", renderSize.width / resolutionScale,
                     renderSize.height / resolutionScale, graphics.frameRateLimit, unsigned(graphics.verticalSync));
+        if (const char *replay = std::getenv("DARK_ANDROID_REPLAY"); replay && *replay) runReplay(replay);
         const char *mute = std::getenv("DARK_MUTE");
         if (!AudioRenderDriver::instance().setMuted(mute && std::strcmp(mute, "1") == 0))
             std::puts("[Audio] mute setting not applied");
@@ -1203,6 +1430,7 @@ void android_main(android_app *app) {
         state.guestStarted = true;
 
         std::vector<SimpleMesh> meshes;
+        BugMarker bugMarker;
         const auto epoch = std::chrono::steady_clock::now();
         auto nextFrame = epoch, nextReport = epoch + std::chrono::seconds(5);
         uint64_t frames = 0;
@@ -1222,12 +1450,15 @@ void android_main(android_app *app) {
             setMenuPointerDisplay(renderer.renderWidth(), renderer.renderHeight(),
                                   uint32_t(ANativeWindow_getWidth(app->window)),
                                   uint32_t(ANativeWindow_getHeight(app->window)));
+            if (std::exchange(markBugRequested, false)) bugMarker.request(fs::path(app->activity->externalDataPath) / "bugs");
             PreviewFramePart part;
             bool frameCompleted = false;
             if (takePreviewFrame(meshes, 2, &part)) {
+                bugMarker.before(meshes, part);
                 renderer.render(meshes, part);
                 if (part.last) {
                     renderer.copyToDisplay();
+                    bugMarker.after(renderer);
                     ++frames;
                     frameCompleted = true;
                 }
@@ -1270,34 +1501,7 @@ void android_main(android_app *app) {
                 const char *value = std::getenv("DARK_ANDROID_OLD_LIMITER");
                 return value && std::strcmp(value, "1") == 0;
             }();
-            static const unsigned abSeconds = [] {
-                const char *value = std::getenv("DARK_ANDROID_AB");
-                return value ? unsigned(std::atoi(value)) : 0u;
-            }();
-            if (abSeconds) {
-                static auto abNext = now + std::chrono::seconds(abSeconds);
-                if (now >= abNext) {
-                    abNext = now + std::chrono::seconds(abSeconds);
-                    static bool abOld = false;
-                    const bool old = abOld = !abOld;
-                    static std::atomic<bool> &abSwitch = []() -> std::atomic<bool> & {
-                        const char *value = std::getenv("DARK_ANDROID_AB_ONLY");
-                        if (value && std::strcmp(value, "phase") == 0)
-                            return darkAndroidPhaseLockOff;
-                        if (value && std::strcmp(value, "draw") == 0)
-                            return darkAndroidDrawShortcutsOff;
-                        if (value && std::strcmp(value, "hint") == 0)
-                            return darkAndroidPerformanceHintOff;
-                        if (value && std::strcmp(value, "place") == 0)
-                            return darkAndroidPlacementOff;
-                        return darkAndroidOldPaths;
-                    }();
-                    abSwitch.store(old, std::memory_order_relaxed);
-                    const auto wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-                    std::printf("[AB] t=%.2f old=%u frames=%llu\n", wall, unsigned(old), static_cast<unsigned long long>(frames));
-                    std::fflush(stdout);
-                }
-            }
+            abTick(now, frames);
             if (fps && (limiterEveryPass || darkAndroidOldPaths.load(std::memory_order_relaxed) ? !renderer.frameInProgress() : frameCompleted)) {
                 nextFrame += std::chrono::nanoseconds(1000000000 / fps);
                 if (nextFrame < now) nextFrame = now;
