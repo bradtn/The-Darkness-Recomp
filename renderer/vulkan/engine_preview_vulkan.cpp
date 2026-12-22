@@ -918,7 +918,8 @@ struct EnginePreviewVulkan::Impl {
     // The panel's refreshes drift against our grid. A request that lands on a
     // refresh edge shows one refresh early or late at random, so steer requests
     // to the middle of a refresh, measured from the latest actual present.
-    // DARK_ANDROID_PHASE_LOCK=0 disables it.
+    // Off by default: on the Thor it changed neither late frames nor power.
+    // DARK_ANDROID_PHASE_LOCK=1 enables it.
     PFN_vkGetPastPresentationTimingGOOGLE getPastTiming = nullptr;
     uint64_t lastActualPresent = 0, phaseSamples = 0;
     int64_t lastPhaseError = 0;
@@ -942,10 +943,13 @@ struct EnginePreviewVulkan::Impl {
     uint64_t lockPhase(uint64_t desired, uint64_t now, bool restart) {
         static const bool enabled = [] {
             const char *value = std::getenv("DARK_ANDROID_PHASE_LOCK");
-            return !value || std::strcmp(value, "0") != 0;
+            return value && std::strcmp(value, "1") == 0;
         }();
+        if (!enabled)
+            return desired;
+        readPastPresents();
         // An actual present older than half a second says nothing useful.
-        if (!enabled || !lastActualPresent || lastActualPresent > desired || now > lastActualPresent + 500000000ull)
+        if (!lastActualPresent || lastActualPresent > desired || now > lastActualPresent + 500000000ull)
             return desired;
 #if defined(__ANDROID__)
         if (darkAndroidPhaseLockOff.load(std::memory_order_relaxed))
@@ -998,7 +1002,6 @@ struct EnginePreviewVulkan::Impl {
             ++pacingResyncs;
             restart = true;
         }
-        readPastPresents();
         desired = lockPhase(desired, now, restart);
         lastDesiredPresent = desired;
         ++pacedPresents;
