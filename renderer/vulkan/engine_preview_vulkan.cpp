@@ -1215,9 +1215,16 @@ struct EnginePreviewVulkan::Impl {
         graveyard.allocator = &allocator;
 
         const auto depthNeeds = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-        if ((formatFeatures(VK_FORMAT_D32_SFLOAT_S8_UINT) & depthNeeds) == depthNeeds)
+        // D24S8 as the D3D11 renderer uses: depth and stencil share one word,
+        // which stencil shadow volumes hit on every covered pixel.
+        const char *depth32 = std::getenv("DARK_VULKAN_DEPTH32");
+        const bool preferDepth32 = depth32 && std::strcmp(depth32, "1") == 0;
+        const bool hasDepth24 = (formatFeatures(VK_FORMAT_D24_UNORM_S8_UINT) & depthNeeds) == depthNeeds;
+        if (hasDepth24 && !preferDepth32)
+            depthFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+        else if ((formatFeatures(VK_FORMAT_D32_SFLOAT_S8_UINT) & depthNeeds) == depthNeeds)
             depthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
-        else if ((formatFeatures(VK_FORMAT_D24_UNORM_S8_UINT) & depthNeeds) == depthNeeds)
+        else if (hasDepth24)
             depthFormat = VK_FORMAT_D24_UNORM_S8_UINT;
         else
             throw std::runtime_error("No sampleable Vulkan depth/stencil format");
@@ -3525,8 +3532,11 @@ return color;
             vk13.CmdSetCullMode(c, boundCull = cull);
         if (!worldStateValid || boundWinding != winding)
             vk13.CmdSetFrontFace(c, boundWinding = winding);
+        // The engine's offset is in depth units (see D3D11 depthBias); Vulkan's
+        // constant factor counts representable depth steps, rounded away from zero.
+        const float offset = (flags & 0x40000) ? std::bit_cast<float>(word(a + 104)) * -0x1p-19f : 0.0f;
         const std::array<float, 2> bias{
-            (flags & 0x40000) ? std::bit_cast<float>(word(a + 104)) * -0x1p-19f : 0.0f,
+            std::copysign(std::ceil(std::abs(offset) * 16777215.0f), offset),
             (flags & 0x40000) ? -std::bit_cast<float>(word(a + 100)) * scale : 0.0f};
         if (!worldStateValid || boundBias != bias) {
             vkCmdSetDepthBias(c, bias[0], 0, bias[1]);
