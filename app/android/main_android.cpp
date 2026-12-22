@@ -32,6 +32,7 @@
 #include "app/windows/mouse_settings.h"
 #include "android_shim.h"
 #include "platform/android/ab_switch.h"
+#include "platform/android/performance_hint.h"
 #include "Xinput.h"
 #include <android/asset_manager.h>
 #include <android/keycodes.h>
@@ -1254,6 +1255,11 @@ void android_main(android_app *app) {
                 nextReport = now + std::chrono::seconds(5);
             }
             const auto fps = graphicsSettings().frameRateLimit;
+            if (frameCompleted) {
+                static DarkAndroidPerformanceHint performanceHint;
+                performanceHint.frame(fps, !darkAndroidPerformanceHintOff.load(std::memory_order_relaxed) &&
+                                               !darkAndroidOldPaths.load(std::memory_order_relaxed));
+            }
             // Only a finished frame uses up its slot. Sleeping after an empty wait
             // would hold a frame that is just late for a whole extra period.
             static const bool limiterEveryPass = [] {
@@ -1276,6 +1282,8 @@ void android_main(android_app *app) {
                             return darkAndroidPhaseLockOff;
                         if (value && std::strcmp(value, "draw") == 0)
                             return darkAndroidDrawShortcutsOff;
+                        if (value && std::strcmp(value, "hint") == 0)
+                            return darkAndroidPerformanceHintOff;
                         return darkAndroidOldPaths;
                     }();
                     abSwitch.store(old, std::memory_order_relaxed);

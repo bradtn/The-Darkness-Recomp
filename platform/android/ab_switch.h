@@ -8,3 +8,5 @@ inline std::atomic<bool> darkAndroidOldPaths{false};
 inline std::atomic<bool> darkAndroidPhaseLockOff{false};
 // DARK_ANDROID_AB_ONLY=draw alternates just the per-draw lookup shortcuts.
 inline std::atomic<bool> darkAndroidDrawShortcutsOff{false};
+// DARK_ANDROID_AB_ONLY=hint alternates the system performance hints.
+inline std::atomic<bool> darkAndroidPerformanceHintOff{false};
