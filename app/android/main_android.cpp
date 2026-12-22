@@ -1258,7 +1258,8 @@ void android_main(android_app *app) {
             const auto fps = graphicsSettings().frameRateLimit;
             if (frameCompleted) {
                 static DarkAndroidThreadPlacement placement;
-                placement.frame(!darkAndroidPlacementOff.load(std::memory_order_relaxed));
+                placement.frame(!darkAndroidPlacementOff.load(std::memory_order_relaxed) &&
+                                !darkAndroidOldPaths.load(std::memory_order_relaxed));
                 static DarkAndroidPerformanceHint performanceHint;
                 performanceHint.frame(fps, !darkAndroidPerformanceHintOff.load(std::memory_order_relaxed) &&
                                                !darkAndroidOldPaths.load(std::memory_order_relaxed));
