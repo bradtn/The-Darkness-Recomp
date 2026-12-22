@@ -1848,6 +1848,14 @@ struct EnginePreviewVulkan::Impl {
         const char *value = std::getenv("DARK_VULKAN_MERGE_DEPTH_ONLY");
         return value ? std::atoi(value) : 0;
     }();
+    // Diagnostic bitmask of merged draws to leave in their own pass: 1 stencil,
+    // 2 game fragment shader, 4 attachments of different sizes, 8 depth writes,
+    // 16 inside a visibility query. 32 merges but rebinds all state around it.
+    const unsigned mergeSkip = [] {
+        const char *value = std::getenv("DARK_VULKAN_MERGE_SKIP");
+        return value ? unsigned(std::atoi(value)) : 0u;
+    }();
+    std::array<uint64_t, 5> mergeKinds{};
     uint64_t mergedDepthOnlyDraws = 0, lostQueries = 0;
     static constexpr uint32_t passProfileLimit = 256;
     const bool passProfile = [] {
@@ -3256,9 +3264,22 @@ return color;
         bool unusedColor = false;
         if (!color && depth && mergeDepthOnlyDraws && pass.open && pass.depth == depth && pass.color &&
             pass.layer == 0 && !pass.general) {
-            color = pass.color;
-            unusedColor = true;
-            ++mergedDepthOnlyDraws;
+            const std::array<bool, 5> kinds{(flags & 0x4000) != 0, fs != nullptr,
+                                            pass.color->width != depth->width || pass.color->height != depth->height,
+                                            (flags & 4) != 0, activeQuery != SIZE_MAX};
+            unsigned mask = 0;
+            for (unsigned i = 0; i < kinds.size(); ++i)
+                if (kinds[i]) {
+                    mask |= 1u << i;
+                    ++mergeKinds[i];
+                }
+            if (!(mask & mergeSkip)) {
+                color = pass.color;
+                unusedColor = true;
+                ++mergedDepthOnlyDraws;
+                if (mergeSkip & 32)
+                    invalidateBindings();
+            }
         }
         const Shader *pipelineFragment = fs;
         if (unusedColor && !fs && mergeDepthOnlyDraws == 1)
@@ -3553,6 +3574,8 @@ return color;
                     output.logicalBlurRegion = written;
             }
         }
+        if (unusedColor && (mergeSkip & 32))
+            invalidateBindings();
         ++draws;
         if (pass.profiled)
             ++current->passRecords.back().draws;
@@ -4188,7 +4211,7 @@ return color;
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
                      "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
-                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu\n",
+                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu mergeKinds stencil=%llu fragment=%llu size=%llu write=%llu query=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -4203,7 +4226,9 @@ return color;
                      (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
                      (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws,
-                     (unsigned long long)lostQueries);
+                     (unsigned long long)lostQueries, (unsigned long long)mergeKinds[0],
+                     (unsigned long long)mergeKinds[1], (unsigned long long)mergeKinds[2],
+                     (unsigned long long)mergeKinds[3], (unsigned long long)mergeKinds[4]);
     }
 };
 
