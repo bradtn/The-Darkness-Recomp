@@ -8,6 +8,7 @@
 #include "simple_mesh.h"
 #include "render_trace.h"
 #include "ppc_recomp_shared.h"
+#include <cstdlib>
 #include <windows.h>
 #include <atomic>
 #include <bit>
@@ -208,8 +209,18 @@ static bool snapshotEngineVertexBindingsInto(uint8_t* base, EngineVertexBindingS
     const uint64_t address = uint64_t(result.deviceAddress) + 1920;
     // Bracket the owned copy and full byte comparison with source/binding
     // checks. The comparison has the same guarded reads as the copy.
+#if defined(__ANDROID__)
+    // The guest thread making this draw is the one that writes the bank, so
+    // the 4 KiB reread only costs CPU here. DARK_ANDROID_BANK_REREAD=1 restores it.
+    static const bool reread = [] {
+        const char* value = std::getenv("DARK_ANDROID_BANK_REREAD");
+        return value && value[0] == '1';
+    }();
+#else
+    constexpr bool reread = true;
+#endif
     if (!current() || !copy(base, address, result.constantBytes.data(), result.constantBytes.size()) ||
-        !equalRenderMemory(base,address,result.constantBytes.data(),result.constantBytes.size()) || !current()) return false;
+        (reread && !equalRenderMemory(base,address,result.constantBytes.data(),result.constantBytes.size())) || !current()) return false;
     incrementBindingCounter(1); return true;
 }
 bool snapshotEngineVertexBindings(uint8_t* base,EngineVertexBindingSnapshot& output) noexcept {

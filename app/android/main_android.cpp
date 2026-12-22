@@ -1220,11 +1220,13 @@ void android_main(android_app *app) {
                                   uint32_t(ANativeWindow_getWidth(app->window)),
                                   uint32_t(ANativeWindow_getHeight(app->window)));
             PreviewFramePart part;
+            bool frameCompleted = false;
             if (takePreviewFrame(meshes, 2, &part)) {
                 renderer.render(meshes, part);
                 if (part.last) {
                     renderer.copyToDisplay();
                     ++frames;
+                    frameCompleted = true;
                 }
             }
             if (takeDisplaySettingsSaveRequest())
@@ -1251,7 +1253,13 @@ void android_main(android_app *app) {
                 nextReport = now + std::chrono::seconds(5);
             }
             const auto fps = graphicsSettings().frameRateLimit;
-            if (fps && !renderer.frameInProgress()) {
+            // Only a finished frame uses up its slot. Sleeping after an empty wait
+            // would hold a frame that is just late for a whole extra period.
+            static const bool limiterEveryPass = [] {
+                const char *value = std::getenv("DARK_ANDROID_OLD_LIMITER");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (fps && (limiterEveryPass ? !renderer.frameInProgress() : frameCompleted)) {
                 nextFrame += std::chrono::nanoseconds(1000000000 / fps);
                 if (nextFrame < now) nextFrame = now;
                 std::this_thread::sleep_until(nextFrame);

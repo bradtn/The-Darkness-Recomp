@@ -3106,7 +3106,10 @@ return color;
         auto *destination = f.uniforms[f.uniformChunk].buffer->mapped() + offset;
         std::memcpy(destination, data, size);
         // Bytes past a smaller upload read as zero, like Metal's padded banks.
-        std::memset(destination + size, 0, uniformRanges[slot] - size);
+        // The fragment bank is exempt: programs index it with constants below its
+        // 64 rows only, and clearing 3 KiB on every change is wasted work.
+        if (slot != fEnv)
+            std::memset(destination + size, 0, uniformRanges[slot] - size);
         f.uniformOffset = offset + uniformRanges[slot];
         std::memcpy(cache.bytes.data(), data, size);
         cache.size = size;
