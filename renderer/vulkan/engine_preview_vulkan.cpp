@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -904,6 +905,37 @@ struct EnginePreviewVulkan::Impl {
     std::vector<ImagePtr> swapchainImages;
     std::vector<VkSemaphore> presentSemaphores;
     bool swapchainDirty = false, swapchainVsync = true;
+    // Frame pacing: with a frame limit, each present asks for a time on a fixed
+    // grid (VK_GOOGLE_display_timing), so frames stay evenly spaced on a panel
+    // refreshing faster than the limit. DARK_ANDROID_PACING=0 disables it.
+    bool framePacing = false;
+    PFN_vkGetRefreshCycleDurationGOOGLE getRefreshCycle = nullptr;
+    uint64_t refreshNanoseconds = 0, lastDesiredPresent = 0, pacedPresents = 0, pacingResyncs = 0;
+    uint32_t presentId = 0;
+    uint64_t nextPresentTime() {
+        const auto limit = frameSettings.frameRateLimit;
+        if (!framePacing || !limit || !refreshNanoseconds)
+            return 0;
+        const double wanted = 1e9 / double(limit);
+        const auto cycles = std::max<uint64_t>(1, uint64_t(std::llround(wanted / double(refreshNanoseconds))));
+        const uint64_t period = cycles * refreshNanoseconds;
+        // A limit the panel cannot divide evenly is left to the frame limiter.
+        if (std::abs(double(period) - wanted) > wanted * 0.02)
+            return 0;
+        timespec clock{};
+        clock_gettime(CLOCK_MONOTONIC, &clock);
+        const uint64_t now = uint64_t(clock.tv_sec) * 1000000000ull + uint64_t(clock.tv_nsec);
+        uint64_t desired = lastDesiredPresent + period;
+        // Two periods ahead covers the GPU time of the frame being submitted.
+        // Outside that window the grid restarts from now.
+        if (!lastDesiredPresent || desired < now + period / 2 || desired > now + 3 * period) {
+            desired = now + 2 * period;
+            ++pacingResyncs;
+        }
+        lastDesiredPresent = desired;
+        ++pacedPresents;
+        return desired;
+    }
     int32_t windowWidth = 0, windowHeight = 0;
     struct PresentRequest {
         uint32_t image = 0;
@@ -1176,6 +1208,18 @@ struct EnginePreviewVulkan::Impl {
         std::vector<const char *> deviceExtensions;
 #if defined(__ANDROID__)
         deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        {
+            uint32_t count = 0;
+            vkEnumerateDeviceExtensionProperties(core.physical, nullptr, &count, nullptr);
+            std::vector<VkExtensionProperties> available(count);
+            vkEnumerateDeviceExtensionProperties(core.physical, nullptr, &count, available.data());
+            const char *value = std::getenv("DARK_ANDROID_PACING");
+            if (!value || std::strcmp(value, "0") != 0)
+                for (const auto &e : available)
+                    framePacing = framePacing || !std::strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            if (framePacing)
+                deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        }
 #endif
         VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceInfo.pNext = &enabled;
@@ -2048,6 +2092,12 @@ struct EnginePreviewVulkan::Impl {
                 presentInfo.swapchainCount = 1;
                 presentInfo.pSwapchains = &swapchain;
                 presentInfo.pImageIndices = &present->image;
+                VkPresentTimeGOOGLE presentTime{++presentId, nextPresentTime()};
+                VkPresentTimesInfoGOOGLE presentTimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+                presentTimes.swapchainCount = 1;
+                presentTimes.pTimes = &presentTime;
+                if (presentTime.desiredPresentTime)
+                    presentInfo.pNext = &presentTimes;
                 const auto presented = vkQueuePresentKHR(queue, &presentInfo);
                 if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_ERROR_SURFACE_LOST_KHR
 #if !defined(__ANDROID__)
@@ -4043,7 +4093,7 @@ return color;
         vkGetPhysicalDeviceSurfacePresentModesKHR(core.physical, windowSurface, &modeCount, modes.data());
         swapchainVsync = frameSettings.verticalSync;
         auto mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!swapchainVsync && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end())
+        if (!swapchainVsync && !(framePacing && frameSettings.frameRateLimit) && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end())
             mode = VK_PRESENT_MODE_MAILBOX_KHR;
         VkExtent2D extent{std::clamp(width, caps.minImageExtent.width, std::max(caps.minImageExtent.width, caps.maxImageExtent.width)),
                           std::clamp(height, caps.minImageExtent.height, std::max(caps.minImageExtent.height, caps.maxImageExtent.height))};
@@ -4231,6 +4281,14 @@ return color;
         output->written = false;
         encodeNativeDisplay(output);
         transition(*output, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, false);
+        if (framePacing && (!refreshNanoseconds || frames % 120 == 0)) {
+            if (!getRefreshCycle)
+                getRefreshCycle = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+                    vkGetDeviceProcAddr(device, "vkGetRefreshCycleDurationGOOGLE"));
+            VkRefreshCycleDurationGOOGLE cycle{};
+            if (getRefreshCycle && getRefreshCycle(device, swapchain, &cycle) == VK_SUCCESS)
+                refreshNanoseconds = cycle.refreshDuration;
+        }
         const PresentRequest request{index};
         submit(false, &request);
     }
@@ -4269,7 +4327,7 @@ return color;
                      "imageBytes=%zu imageAllocated=%zu deviceBytes=%llu blockBytes=%llu dedicated=%llu "
                      "vertexCache=%zu indexCache=%zu transientGeometry=%llu "
                      "passBreaks barrier=%llu target=%llu query=%llu reopen=%llu clears folded=%llu flushed=%llu inPass=%llu "
-                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu mergeKinds stencil=%llu fragment=%llu size=%llu write=%llu query=%llu\n",
+                     "resourceSetReuses=%llu mergedDepthOnly=%llu lostQueries=%llu pacing refreshNs=%llu paced=%llu resyncs=%llu mergeKinds stencil=%llu fragment=%llu size=%llu write=%llu query=%llu\n",
                      (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)rejected,
                      (unsigned long long)shaderCompiles, (unsigned long long)pipelineCompiles,
                      (unsigned long long)uploads, (unsigned long long)bc1Uploads, (unsigned long long)bc3Uploads,
@@ -4284,7 +4342,8 @@ return color;
                      (unsigned long long)passBreaks.query, (unsigned long long)passBreaks.reopen,
                      (unsigned long long)passBreaks.foldedClears, (unsigned long long)passBreaks.flushedClears,
                      (unsigned long long)passBreaks.inPassClears, (unsigned long long)resourceSetReuses, (unsigned long long)mergedDepthOnlyDraws,
-                     (unsigned long long)lostQueries, (unsigned long long)mergeKinds[0],
+                     (unsigned long long)lostQueries, (unsigned long long)refreshNanoseconds,
+                     (unsigned long long)pacedPresents, (unsigned long long)pacingResyncs, (unsigned long long)mergeKinds[0],
                      (unsigned long long)mergeKinds[1], (unsigned long long)mergeKinds[2],
                      (unsigned long long)mergeKinds[3], (unsigned long long)mergeKinds[4]);
     }
