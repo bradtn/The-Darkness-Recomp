@@ -957,6 +957,19 @@ struct EnginePreviewVulkan::Impl {
         const int64_t step = restart ? refresh : refresh / 32;
         return uint64_t(int64_t(desired) + std::clamp(error, -step, step));
     }
+    // Whether the frame limit can be paced on this panel. Until the refresh is
+    // known, assume it can; present() recreates the swapchain if that changes.
+    bool pacingWanted() const {
+        const auto limit = frameSettings.frameRateLimit;
+        if (!framePacing || !limit)
+            return false;
+        if (!refreshNanoseconds)
+            return true;
+        const double wanted = 1e9 / double(limit);
+        const double cycles = std::max(1.0, std::round(wanted / double(refreshNanoseconds)));
+        return std::abs(cycles * double(refreshNanoseconds) - wanted) <= wanted * 0.02;
+    }
+    bool swapchainPaced = false;
     uint64_t nextPresentTime() {
         const auto limit = frameSettings.frameRateLimit;
 #if defined(__ANDROID__)
@@ -4150,8 +4163,9 @@ return color;
         std::vector<VkPresentModeKHR> modes(modeCount);
         vkGetPhysicalDeviceSurfacePresentModesKHR(core.physical, windowSurface, &modeCount, modes.data());
         swapchainVsync = frameSettings.verticalSync;
+        swapchainPaced = pacingWanted();
         auto mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!swapchainVsync && !(framePacing && frameSettings.frameRateLimit) && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end())
+        if (!swapchainVsync && !swapchainPaced && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end())
             mode = VK_PRESENT_MODE_MAILBOX_KHR;
         VkExtent2D extent{std::clamp(width, caps.minImageExtent.width, std::max(caps.minImageExtent.width, caps.maxImageExtent.width)),
                           std::clamp(height, caps.minImageExtent.height, std::max(caps.minImageExtent.height, caps.maxImageExtent.height))};
@@ -4301,7 +4315,7 @@ return color;
             submit(false);
             return;
         }
-        if (swapchainDirty || !swapchain || swapchainVsync != frameSettings.verticalSync) {
+        if (swapchainDirty || !swapchain || swapchainVsync != frameSettings.verticalSync || swapchainPaced != pacingWanted()) {
             submit(true);
             ensureCommand();
             createSwapchain();
