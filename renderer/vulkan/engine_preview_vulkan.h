@@ -70,6 +70,8 @@ class EnginePreviewVulkan {
     uint32_t readPixel(uint32_t x, uint32_t y);
     std::vector<uint8_t> readPixels();
     void saveBmp(const std::filesystem::path &path);
+    // The ramp in effect; commands carry one only when it changes.
+    std::shared_ptr<const Native::DisplayGamma> displayGamma() const;
     void printPerformance() const;
     MetalFrameTimings timings() const noexcept;
     void takeCompletedTimings(std::vector<MetalFrameTimings> &output);

@@ -4702,6 +4702,9 @@ void EnginePreviewVulkan::saveBmp(const std::filesystem::path &path) {
     if (!out)
         throw std::runtime_error("Cannot write Vulkan capture");
 }
+std::shared_ptr<const Native::DisplayGamma> EnginePreviewVulkan::displayGamma() const {
+    return impl_->gamma;
+}
 void EnginePreviewVulkan::printPerformance() const {
     impl_->printPerformance();
 }

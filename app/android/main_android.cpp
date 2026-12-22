@@ -8,7 +8,7 @@
 //   env=A=1;B=2    environment variables applied before anything starts
 // Clicking both sticks together saves the next frames to files/bugs: pictures
 // plus a .dkf capture. DARK_ANDROID_REPLAY=<file.dkf> plays one back in a loop
-// without the game (see runReplay).
+// without running the game (see runReplay).
 #include "runtime/native/runtime.h"
 #include "runtime/native/audio_driver.h"
 #include "runtime/native/developer_tools.h"
@@ -873,6 +873,7 @@ class BugMarker {
     bool active = false, inFrame = false;
     fs::path stem;
     std::vector<CapturedFrame> frames;
+    SimpleMesh current; // Renderer state the first frame starts with.
 
 public:
     void request(const fs::path &directory) {
@@ -893,10 +894,12 @@ public:
         active = true;
         inFrame = false;
     }
-    void before(const std::vector<SimpleMesh> &meshes, const PreviewFramePart &part) {
+    void before(const EnginePreviewVulkan &renderer, const std::vector<SimpleMesh> &meshes, const PreviewFramePart &part) {
         if (!active) return;
         if (part.first) {
+            if (frames.empty()) current.displayGamma = renderer.displayGamma();
             frames.emplace_back();
+            if (current.displayGamma) frames.back().push_back(std::exchange(current, {}));
             inFrame = true;
         }
         if (inFrame) frames.back().insert(frames.back().end(), meshes.begin(), meshes.end());
@@ -1454,7 +1457,7 @@ void android_main(android_app *app) {
             PreviewFramePart part;
             bool frameCompleted = false;
             if (takePreviewFrame(meshes, 2, &part)) {
-                bugMarker.before(meshes, part);
+                bugMarker.before(renderer, meshes, part);
                 renderer.render(meshes, part);
                 if (part.last) {
                     renderer.copyToDisplay();
