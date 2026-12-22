@@ -27,6 +27,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#if defined(__ANDROID__)
+#include "platform/android/ab_switch.h"
+#endif
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -914,6 +917,12 @@ struct EnginePreviewVulkan::Impl {
     uint32_t presentId = 0;
     uint64_t nextPresentTime() {
         const auto limit = frameSettings.frameRateLimit;
+#if defined(__ANDROID__)
+        if (darkAndroidOldPaths.load(std::memory_order_relaxed)) {
+            lastDesiredPresent = 0;
+            return 0;
+        }
+#endif
         if (!framePacing || !limit || !refreshNanoseconds)
             return 0;
         const double wanted = 1e9 / double(limit);

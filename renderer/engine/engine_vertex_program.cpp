@@ -9,6 +9,9 @@
 #include "render_trace.h"
 #include "ppc_recomp_shared.h"
 #include <cstdlib>
+#if defined(__ANDROID__)
+#include "platform/android/ab_switch.h"
+#endif
 #include <windows.h>
 #include <atomic>
 #include <bit>
@@ -212,10 +215,11 @@ static bool snapshotEngineVertexBindingsInto(uint8_t* base, EngineVertexBindingS
 #if defined(__ANDROID__)
     // The guest thread making this draw is the one that writes the bank, so
     // the 4 KiB reread only costs CPU here. DARK_ANDROID_BANK_REREAD=1 restores it.
-    static const bool reread = [] {
+    static const bool alwaysReread = [] {
         const char* value = std::getenv("DARK_ANDROID_BANK_REREAD");
         return value && value[0] == '1';
     }();
+    const bool reread = alwaysReread || darkAndroidOldPaths.load(std::memory_order_relaxed);
 #else
     constexpr bool reread = true;
 #endif

@@ -31,6 +31,7 @@
 #include "app/windows/keyboard_settings.h"
 #include "app/windows/mouse_settings.h"
 #include "android_shim.h"
+#include "platform/android/ab_switch.h"
 #include "Xinput.h"
 #include <android/asset_manager.h>
 #include <android/keycodes.h>
@@ -1259,7 +1260,22 @@ void android_main(android_app *app) {
                 const char *value = std::getenv("DARK_ANDROID_OLD_LIMITER");
                 return value && std::strcmp(value, "1") == 0;
             }();
-            if (fps && (limiterEveryPass ? !renderer.frameInProgress() : frameCompleted)) {
+            static const unsigned abSeconds = [] {
+                const char *value = std::getenv("DARK_ANDROID_AB");
+                return value ? unsigned(std::atoi(value)) : 0u;
+            }();
+            if (abSeconds) {
+                static auto abNext = now + std::chrono::seconds(abSeconds);
+                if (now >= abNext) {
+                    abNext = now + std::chrono::seconds(abSeconds);
+                    const bool old = !darkAndroidOldPaths.load(std::memory_order_relaxed);
+                    darkAndroidOldPaths.store(old, std::memory_order_relaxed);
+                    const auto wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::printf("[AB] t=%.2f old=%u frames=%llu\n", wall, unsigned(old), static_cast<unsigned long long>(frames));
+                    std::fflush(stdout);
+                }
+            }
+            if (fps && (limiterEveryPass || darkAndroidOldPaths.load(std::memory_order_relaxed) ? !renderer.frameInProgress() : frameCompleted)) {
                 nextFrame += std::chrono::nanoseconds(1000000000 / fps);
                 if (nextFrame < now) nextFrame = now;
                 std::this_thread::sleep_until(nextFrame);
