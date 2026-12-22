@@ -74,6 +74,12 @@ inline constexpr char maskedColor[] = R"GLSL(#version 450
 layout(location=0) out vec4 result;
 void main() {result=vec4(1);}
 )GLSL";
+// Same, with the depth written by the shader: the driver must then run every
+// fragment through the full depth/stencil test, never a coarse early reject.
+inline constexpr char maskedColorDepth[] = R"GLSL(#version 450
+layout(location=0) out vec4 result;
+void main() {result=vec4(1);gl_FragDepth=gl_FragCoord.z;}
+)GLSL";
 inline constexpr char logicalBloomFragment[] = R"GLSL(#version 450
 layout(set=0,binding=0) uniform sampler2D source;
 layout(push_constant) uniform Control {uvec4 control;};

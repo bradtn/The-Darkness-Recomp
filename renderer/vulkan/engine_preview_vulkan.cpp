@@ -789,7 +789,7 @@ struct EnginePreviewVulkan::Impl {
     std::unordered_map<FragmentKey, Shader, FragmentHash> fragmentShaders;
     struct NativeShaders {
         Shader simpleVertex, alphaFragment, colorFragment, videoFragment, screenVertex, transferColor,
-            transferDepth, maskedColor, logicalBloom, clearVertex, clearFragment, display, displayTexel, fxaa;
+            transferDepth, maskedColor, maskedColorDepth, logicalBloom, clearVertex, clearFragment, display, displayTexel, fxaa;
     } native;
     struct Pipeline {
         VkPipeline state = VK_NULL_HANDLE;
@@ -1416,6 +1416,7 @@ struct EnginePreviewVulkan::Impl {
         native.transferColor = glsl(G::transferColor, false);
         native.transferDepth = glsl(G::transferDepth, false);
         native.maskedColor = glsl(G::maskedColor, false);
+        native.maskedColorDepth = glsl(G::maskedColorDepth, false);
         native.logicalBloom = glsl(G::logicalBloomFragment, false);
         native.clearVertex = glsl(G::clearVertex, true);
         native.clearFragment = glsl(G::clearFragment, false);
@@ -1844,7 +1845,10 @@ struct EnginePreviewVulkan::Impl {
     const int mergeDepthOnlyDraws = [] {
         // Off by default: it broke textures and froze gameplay on the Thor.
         // 1 gives merged draws a constant fragment shader; 2 leaves the
-        // pipeline without a fragment stage, as the broken build did.
+        // pipeline without a fragment stage, as the broken build did; 3 also
+        // writes the depth from the fragment shader. The merged draws are
+        // stencil shadow volumes, whose depth-fail counts a coarse (LRZ)
+        // depth reject would lose.
         const char *value = std::getenv("DARK_VULKAN_MERGE_DEPTH_ONLY");
         return value ? std::atoi(value) : 0;
     }();
@@ -3284,6 +3288,8 @@ return color;
         const Shader *pipelineFragment = fs;
         if (unusedColor && !fs && mergeDepthOnlyDraws == 1)
             pipelineFragment = &native.maskedColor;
+        if (unusedColor && !fs && mergeDepthOnlyDraws == 3)
+            pipelineFragment = &native.maskedColorDepth;
         const auto &p = pipeline(vs, pipelineFragment, color ? color->format : VK_FORMAT_UNDEFINED,
                                  depth ? depth->format : VK_FORMAT_UNDEFINED, flags, a, false, unusedColor);
         const uint32_t requiredTextures = p.textures, requiredCubes = p.cubes;
