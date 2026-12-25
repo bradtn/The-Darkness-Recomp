@@ -1,5 +1,6 @@
 #include "stall_profiler_lock.h"
 #include "stall_profiler.h"
+#include "guest_lock_trace.h"
 #include "runtime.h"
 #include "audio_driver.h"
 #include "audio_resampler_trace.h"
@@ -3228,8 +3229,19 @@ PPC_FUNC(__imp__NtCreateEvent) {
     memory->write32(out, id);
     ctx.r3.u64 = 0;
 }
+// Event sets and waits in the lock flight recorder (guest_lock_trace.h).
+static void traceGuestSync(const PPCContext& ctx, uint8_t* base, int step, uint32_t handle) {
+#if DARK_GUEST_LOCK_TRACE
+    using namespace DarkRecomp::Native::GuestLockTrace;
+    record(PPC_LOAD_U32(PPC_LOAD_U32(ctx.r13.u32 + 256) + 332),
+           step == 0 ? Op::SetEvent : step == 1 ? Op::WaitBegin : Op::WaitEnd, handle, uint32_t(ctx.lr));
+#else
+    (void)ctx; (void)base; (void)step; (void)handle;
+#endif
+}
 PPC_FUNC(__imp__NtSetEvent) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+    traceGuestSync(ctx, base, 0, ctx.r3.u32);
     auto event = object(ctx.r3.u32);
     if (!event) { ctx.r3.u64 = 0xc0000008; return; }
     using SetEventFunction = LONG (NTAPI*)(HANDLE, LONG*);
@@ -3280,7 +3292,9 @@ PPC_FUNC(__imp__NtWaitForSingleObjectEx) {
     {
         StallProfiler::Scope wait(StallProfiler::Section::Wait, "nativeTimedWait",
             ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-handle");
+        traceGuestSync(ctx, base, 1, ctx.r3.u32);
         result = nativeTimedWait(target->handle, ctx.r5.u32 != 0, ctx.r6.u32 ? &ticks : nullptr);
+        traceGuestSync(ctx, base, 2, ctx.r3.u32);
     }
     if (profileWait) {
         const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(

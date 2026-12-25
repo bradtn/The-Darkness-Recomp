@@ -23,6 +23,8 @@ option(DARK_ANDROID_RUNTIME_ONLY "Build the translation and runtime libraries wi
 add_compile_definitions(DARK_HOST_POSIX=1)
 # Guest loads skip the null/MMIO range check; the host maps zero pages there.
 add_compile_definitions(DARK_GUEST_ZERO_PAGES=1)
+# Record guest lock and event operations in memory; printed on a deadlock or crash.
+add_compile_definitions(DARK_GUEST_LOCK_TRACE=1)
 # The NDK makes -Wformat-security an error; the diagnostics print fixed
 # internal format tables, which macOS and Windows already accept.
 add_compile_options(-Wno-error=format-security)
@@ -89,6 +91,7 @@ add_library(DarkRuntime STATIC
     runtime/native/observer_cpu_diagnostic.cpp
     runtime/native/main_world_cpu_diagnostic.cpp
     runtime/native/guest_thread_dispatch_trace.cpp
+    runtime/native/guest_lock_trace.cpp
     runtime/native/application_thread_qos.cpp
     runtime/native/render_frame_witness.cpp
     renderer/engine/render_trace.cpp renderer/engine/stored_geometry.cpp renderer/engine/scene_work.cpp

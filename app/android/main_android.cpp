@@ -9,6 +9,7 @@
 // Clicking both sticks together saves the next frames to files/bugs: pictures
 // plus a .dkf capture. DARK_ANDROID_REPLAY=<file.dkf> plays one back in a loop
 // without running the game (see runReplay).
+#include "runtime/native/guest_lock_trace.h"
 #include "runtime/native/runtime.h"
 #include "runtime/native/audio_driver.h"
 #include "runtime/native/developer_tools.h"
@@ -1171,8 +1172,27 @@ void reportLongWaits() {
     }
     if (found) std::fflush(nullptr);
 }
+// On a crash, print the lock recorder, then let the previous handler (Android's
+// own, which writes the tombstone) take the fault when the instruction reruns.
+struct sigaction previousSegv, previousBus;
+void crashHandler(int number, siginfo_t *, void *) {
+    static std::atomic<bool> entered{false};
+    const int savedErrno = errno;
+    if (!entered.exchange(true)) {
+        GuestLockTrace::dump(nullptr, number == SIGBUS ? "crash (SIGBUS)" : "crash (SIGSEGV)");
+        usleep(200000); // The log reader drains the pipe.
+    }
+    sigaction(number, number == SIGBUS ? &previousBus : &previousSegv, nullptr);
+    errno = savedErrno;
+}
 void start() {
     hostThread = pid_t(gettid());
+    struct sigaction crash {};
+    crash.sa_sigaction = crashHandler;
+    crash.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&crash.sa_mask);
+    sigaction(SIGSEGV, &crash, &previousSegv);
+    sigaction(SIGBUS, &crash, &previousBus);
     struct sigaction action {};
     action.sa_sigaction = handler;
     action.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -1185,6 +1205,7 @@ void start() {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             reportLongWaits();
+            if (memory) GuestLockTrace::reportStuckLocks(memory->base(), 5);
             const uint64_t now = beat.load();
             if (now != last) {
                 if (reported) std::printf("[HostWatch] frame loop resumed after %d s\n", stalledSeconds);
