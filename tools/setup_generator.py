@@ -21,6 +21,7 @@ PATCHES = BASE_PATCHES + (
     ROOT / "tools/patches/xenonrecomp-non-argument-locals.patch",
     ROOT / "tools/patches/xenonrecomp-stack-accesses.patch",
     PORTABLE_ADDRESSING_PATCH,
+    ROOT / "tools/patches/xenonrecomp-memory-barriers.patch",
 )
 LEGACY_PATCH_SERIES = (BASE_PATCHES + (PORTABLE_ADDRESSING_PATCH,),)
 

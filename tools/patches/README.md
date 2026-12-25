@@ -57,6 +57,11 @@ direct guest addressing. Scalar and stack accesses use the same helper in the co
 template. The template also handles ARM FPCR rounding encodings separately
 from x86 MXCSR.
 
+`xenonrecomp-memory-barriers.patch` is last. `lwsync`, `sync` and `eieio` emit
+`PPC_LWSYNC`, `PPC_SYNC` and `PPC_EIEIO` instead of nothing. The context template
+makes them fences on ARM64, which reorders like Xenon does, and leaves them empty
+on x86.
+
 `tools/build.ps1` and `tools/build_macos.sh` run `tools/setup_generator.py`
 before compiling. Setup builds the patch series in a temporary directory and
 recognizes the pinned original and intermediate versions of both earlier patch

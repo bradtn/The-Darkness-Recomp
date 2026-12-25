@@ -205,6 +205,17 @@ inline void PPCStoreU64(uint8_t* base, uint32_t address, uint64_t value) {
 #ifndef PPC_STACK_STORE_U64
 #define PPC_STACK_STORE_U64(x, y) (*(volatile uint64_t*)PPCGuestPointer(base, uint32_t(x)) = __builtin_bswap64(uint64_t(y)))
 #endif
+// Guest barriers. x86 already keeps the order lwsync and eieio ask for; ARM is
+// as weakly ordered as Xenon, so publishing data or releasing a lock needs them.
+#if defined(__aarch64__)
+#define PPC_LWSYNC() std::atomic_thread_fence(std::memory_order_acq_rel)
+#define PPC_EIEIO() std::atomic_thread_fence(std::memory_order_acq_rel)
+#define PPC_SYNC() std::atomic_thread_fence(std::memory_order_seq_cst)
+#else
+#define PPC_LWSYNC() ((void)0)
+#define PPC_EIEIO() ((void)0)
+#define PPC_SYNC() ((void)0)
+#endif
 // Xenon MMIO is not guest RAM. Until a renderer owns these registers,
 // return reset values for reads and discard writes so translated hardware
 // paths remain observable without faulting on reserved address ranges.

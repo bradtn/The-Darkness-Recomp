@@ -1,0 +1,29 @@
+--- a/XenonRecomp/recompiler.cpp
++++ b/XenonRecomp/recompiler.cpp
+@@ -998,7 +998,7 @@
+         break;
+ 
+     case PPC_INST_EIEIO:
+-        // no op
++        println("\tPPC_EIEIO();");
+         break;
+ 
+     case PPC_INST_EXTSB:
+@@ -1374,7 +1374,7 @@
+         break;
+ 
+     case PPC_INST_LWSYNC:
+-        // no op
++        println("\tPPC_LWSYNC();");
+         break;
+ 
+     case PPC_INST_LWZ:
+@@ -1888,7 +1888,7 @@
+         break;
+ 
+     case PPC_INST_SYNC:
+-        // no op
++        println("\tPPC_SYNC();");
+         break;
+ 
+     case PPC_INST_TDLGEI:
