@@ -31,6 +31,7 @@
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace DarkRecomp::Native {
@@ -69,6 +70,17 @@ Memory::Memory() {
         if (mmap(PPCGuestPointer(base_, 0xe0000000u), 0x1ffff000, PROT_NONE,
                  MAP_FIXED | MAP_SHARED, backing, 4096) == MAP_FAILED)
             throw std::runtime_error("Cannot map the guest E physical alias");
+#if DARK_GUEST_ZERO_PAGES
+        // Translated loads from the null range and the MMIO windows read these
+        // zero pages instead of checking every address. They stay reserved in
+        // the VirtualAlloc bookkeeping, so host pointer checks still reject
+        // them; stores keep their own check. The first window gets one more
+        // page for a load across its end; memory follows the other two.
+        for (const auto& [first, bytes] : {std::pair{0u, 0x10000u}, std::pair{0x7fc00000u, 0x101000u},
+                                           std::pair{0x7fe00000u, 0x100000u}})
+            if (mprotect(base_ + first, bytes, PROT_READ))
+                throw std::runtime_error("Cannot map the guest zero pages");
+#endif
 #endif
         close(backing); backing = -1;
         if (!commit(0x10000, 0x0fff0000) || !commit(0x10000000, 0x20000000))

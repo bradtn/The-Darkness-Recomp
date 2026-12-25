@@ -21,6 +21,8 @@ option(DARK_ANDROID_RUNTIME_ONLY "Build the translation and runtime libraries wi
 
 # Shared runtime switches: the POSIX host branches that macOS introduced.
 add_compile_definitions(DARK_HOST_POSIX=1)
+# Guest loads skip the null/MMIO range check; the host maps zero pages there.
+add_compile_definitions(DARK_GUEST_ZERO_PAGES=1)
 # The NDK makes -Wformat-security an error; the diagnostics print fixed
 # internal format tables, which macOS and Windows already accept.
 add_compile_options(-Wno-error=format-security)

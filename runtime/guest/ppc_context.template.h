@@ -126,20 +126,30 @@ PPC_COLD inline uint64_t PPCLoadSpecial(uint32_t address, unsigned width) {
     if (PPCIsInvalidGuestAddress(address)) PPCTraceInvalidGuestLoad(address, width);
     return 0;
 }
+// DARK_GUEST_ZERO_PAGES: the host maps the special ranges as read-only zero
+// pages (Memory::Memory), so a load gives the same zero without a check.
+inline bool PPCLoadNeedsSpecial(uint32_t address) {
+#if DARK_GUEST_ZERO_PAGES
+    (void)address;
+    return false;
+#else
+    return PPCIsSpecialGuestAddress(address);
+#endif
+}
 inline uint8_t PPCLoadU8(uint8_t* base, uint32_t address) {
-    if (PPC_UNLIKELY(PPCIsSpecialGuestAddress(address))) return uint8_t(PPCLoadSpecial(address, 1));
+    if (PPC_UNLIKELY(PPCLoadNeedsSpecial(address))) return uint8_t(PPCLoadSpecial(address, 1));
     return *(volatile uint8_t*)PPCGuestPointer(base, address);
 }
 inline uint16_t PPCLoadU16(uint8_t* base, uint32_t address) {
-    if (PPC_UNLIKELY(PPCIsSpecialGuestAddress(address))) return uint16_t(PPCLoadSpecial(address, 2));
+    if (PPC_UNLIKELY(PPCLoadNeedsSpecial(address))) return uint16_t(PPCLoadSpecial(address, 2));
     return __builtin_bswap16(*(volatile uint16_t*)PPCGuestPointer(base, address));
 }
 inline uint32_t PPCLoadU32(uint8_t* base, uint32_t address) {
-    if (PPC_UNLIKELY(PPCIsSpecialGuestAddress(address))) return uint32_t(PPCLoadSpecial(address, 4));
+    if (PPC_UNLIKELY(PPCLoadNeedsSpecial(address))) return uint32_t(PPCLoadSpecial(address, 4));
     return __builtin_bswap32(*(volatile uint32_t*)PPCGuestPointer(base, address));
 }
 inline uint64_t PPCLoadU64(uint8_t* base, uint32_t address) {
-    if (PPC_UNLIKELY(PPCIsSpecialGuestAddress(address))) return PPCLoadSpecial(address, 8);
+    if (PPC_UNLIKELY(PPCLoadNeedsSpecial(address))) return PPCLoadSpecial(address, 8);
     return __builtin_bswap64(*(volatile uint64_t*)PPCGuestPointer(base, address));
 }
 #ifndef PPC_LOAD_U8
