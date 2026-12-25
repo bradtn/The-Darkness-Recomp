@@ -63,18 +63,15 @@ cr_as_local = false
 non_volatile_local_ranges = []
 non_argument_local_ranges = []
 
-# Android (arm64, NDK clang) shares the portable macOS generator profile: every
-# register lives in PPCContext and register_sync is unnecessary.
-[android]
-register_sync = []
-
-[android.main]
-ctr_as_local = false
-xer_as_local = false
-reserved_as_local = false
-cr_as_local = false
-non_volatile_local_ranges = []
-non_argument_local_ranges = []
+# Android (arm64, NDK clang) uses the default profile's register locals: NDK
+# clang then keeps guest registers in host registers instead of loading and
+# storing PPCContext fields for every instruction. The macOS-only observers at
+# indirect calls are not active there; the frame witness also is, so its r25/r31
+# are published at the VdSwap import call (LR 0x828678D8). These entries are
+# added to the shared register_sync list below.
+[[android.extra_register_sync]]
+address = 0x828678D4
+registers = ["r25", "r31"]
 
 # Stack probe: reads the requested frame size in r12 from every caller.
 [[register_sync]]

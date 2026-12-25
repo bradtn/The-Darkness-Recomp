@@ -54,9 +54,10 @@ tools/build_android.sh       host generator + translation + NDK cross build + AP
 
 ## Generator profile
 
-`config/darkness.toml` gains `[android]` and `[android.main]`, identical to the macOS
-profile: every PPC register lives in `PPCContext`, no register locals, no
-`register_sync`. `tools/recompile.py` honours `DARK_HOST_PROFILE=android` so a Linux
+The Android build uses the default profile in `config/darkness.toml`, with PPC
+registers in C++ locals as on Windows. (Until build 49 it copied the macOS profile,
+which keeps every register in `PPCContext`.) `[[android.extra_register_sync]]` adds
+the VdSwap call, where the POSIX frame witness reads r25/r31. `tools/recompile.py` honours `DARK_HOST_PROFILE=android` so a Linux
 host can generate for Android. The manifest records the profile; a build for one
 profile never consumes another profile's output.
 

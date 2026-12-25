@@ -84,6 +84,8 @@ def main() -> int:
     # Per-instruction tables the generator reads: hooks and register syncs.
     table_arrays = {name: overrides.get(name, config_source.get(name, []))
                     for name in ("midasm_hook", "register_sync")}
+    # Entries only one host profile needs, on top of the shared list.
+    table_arrays["register_sync"] = [*table_arrays["register_sync"], *overrides.get("extra_register_sync", [])]
     for key in ("file_path", "switch_table_file_path"):
         config[key] = os.path.relpath((config_path.parent / config[key]).resolve(), out).replace("\\", "/")
     config["out_directory_path"] = "."
