@@ -31,6 +31,17 @@ add_compile_options(-Wno-error=format-security)
 add_compile_options(-march=armv8.2-a -fno-semantic-interposition)
 # Bind calls inside libdarkrecomp.so directly instead of through the PLT.
 add_link_options(-Wl,-Bsymbolic)
+# Optimise across files at the link, so the runtime, the renderer and the import
+# thunks inline into each other. Weak translated functions keep their overrides:
+# the linker resolves those before anything is inlined. The cache only makes
+# later links faster.
+option(DARK_ANDROID_LTO "ThinLTO for the Android libraries (Release only)" ON)
+if(DARK_ANDROID_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(DARK_LTO_JOBS 16 CACHE STRING "ThinLTO link threads")
+    add_compile_options(-flto=thin)
+    add_link_options(-flto=thin -fuse-ld=lld -Wl,--lto-O3 "-Wl,--thinlto-jobs=${DARK_LTO_JOBS}"
+        "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache")
+endif()
 
 set(ENV{DARK_HOST_PROFILE} android)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/recompile.py"
